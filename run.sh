@@ -90,7 +90,9 @@ stop_all() {
 # boot otherwise.
 image() {
     local tag old
-    tag="tensorfold-run:$(cd "$SRC" && find src pyproject.toml run-constraints.txt -type f -not -name '*.pyc' -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -c1-12)"
+    # LC_ALL=C: sort order follows the locale, and a systemd unit (en_US.utf8) and a shell (C.UTF-8) hashed the same
+    # source to two tags, each build deleting the other's image (1 Dec)
+    tag="tensorfold-run:$(cd "$SRC" && find src pyproject.toml run-constraints.txt -type f -not -name '*.pyc' -print0 | LC_ALL=C sort -z | xargs -0 sha1sum | sha1sum | cut -c1-12)"
     if ! docker image inspect "$tag" >/dev/null 2>&1; then
         echo "run: installing this checkout into the image $tag (once per source change)" >&2
         docker rm -f tensorfold-build >/dev/null 2>&1 || true
