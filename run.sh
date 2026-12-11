@@ -281,9 +281,10 @@ qwen_fp4() {
 # Qwen4-35B-A3B is Flash Next's architecture at smaller widths, served by the same engine with every width read from
 # config.json (notes tf-runs/qwen4-1211/PLAN.md). RadixArk's checkpoint: NVFP4 routed experts, BF16 dense layers and
 # head, FP8 n-gram table, the BF16 1207 MTP head. Its tokenizer and template come from tokenizer-compat/. Opt-in swap
-# target until the W1 gates and the TrueScore pair decide (playbook 11.9)
+# target until the W1 gates and the TrueScore pair decide (playbook 11.9). bf16 KV: on Qwen4 int8 KV costs teacher-forced
+# KL 0.036/0.171/0.027 against Flash Next's 0.003/0.048/0.0005, and the weights take 29 GB (tf-runs/qwen4-1211 W1b)
 qwen4_35b() {
-    QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark}" VISION=0 qwen qwen4-35b-a3b
+    QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark}" VISION=0 KV="${KV:-bf16}" qwen qwen4-35b-a3b
 }
 
 # The dense 27B: EXL3 3.00bpw puts out 103 tok/s against NVIDIA's NVFP4 at 86 (one stream, six prompt kinds, greedy and
