@@ -7,6 +7,7 @@ the shared expert and the head, the hyper-connections as the FP8 values in C2.""
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -128,3 +129,28 @@ def test_the_loader_reads_both_arms(converted, cpu_loader):
             s = tensor(out, name + ".weight_scale_inv")
             want = (want.float().view(want.shape[0], -1, 64) * s[..., None]).view(want.shape).to(torch.bfloat16)
         assert torch.equal(w.layers[0].attn_hc.up.weight, want)
+
+
+def _counts_once(folder: Path) -> None:
+    from tensorfold.cuda.capacity import headers
+
+    where = json.loads((folder / "model.safetensors.index.json").read_text())["weight_map"]
+    seen = headers(folder)                              # raises on a tensor two files both claim
+    assert set(seen) == set(where)
+
+
+def test_the_startup_estimate_counts_each_tensor_once(converted):
+    """W1 2026-12-11: the -c1 boot died on "duplicate checkpoint tensor", because the estimate read every tensor of
+    the linked source shards beside the FP8 files that replace some of them."""
+
+    _, root, _ = converted
+    for arm in ("c1", "c1hc"):
+        _counts_once(root / arm)
+
+
+@pytest.mark.parametrize("arm", ["c1", "c1hc"])
+def test_the_real_requant_folders_hold_each_tensor_once(arm):
+    folder = Path(os.environ.get("QWEN4_MODELS", Path.home() / "models")) / f"Qwen4-35B-A3B-NVFP4-radixark-{arm}"
+    if not (folder / "model.safetensors.index.json").is_file():
+        pytest.skip(f"no {folder}")
+    _counts_once(folder)
