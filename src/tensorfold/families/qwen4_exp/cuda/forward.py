@@ -62,7 +62,7 @@ def hc_block(hc: HC, b: Buffers, R: int, eps: float, streams: int, low: int, mod
     prompt = b.prefill and R > FUSED_ROWS
     inject = inject_out[:R] if hc.inject else None
     if prompt:
-        fused = _hc_fuser(h.device)
+        fused = _hc_fuser(h.device, dims=h.shape[1] // streams)
         if fused is not None:
             fused(h[:R], b.pss[:R], hc.scale, b.normed[:R], b.xs_normed[:R], streams, eps, mode,
                   branch=branch, inject=inject_prev, y=y, wts=wts)

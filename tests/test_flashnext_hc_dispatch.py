@@ -57,7 +57,7 @@ def test_an_older_triton_can_keep_the_released_kernel_on_gb10(monkeypatch):
 def test_check_is_once_per_device_and_caches_both_outcomes(monkeypatch, capsys, equal):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
     calls = []
-    def check(candidate, device):
+    def check(candidate, device, dims=2560):
         calls.append(device.index)
         return equal
     monkeypatch.setattr(hc_check, "_check", check)
@@ -86,7 +86,7 @@ def test_concurrent_first_callers_wait_for_the_same_result(monkeypatch, capsys):
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
     entered, release, calls = Event(), Event(), []
-    def check(candidate, device):
+    def check(candidate, device, dims=2560):
         calls.append(device.index)
         entered.set()
         assert release.wait(5)
@@ -113,3 +113,18 @@ def test_upmix_and_normalization_have_independent_cached_results(monkeypatch, ca
     assert calls == ["norm", "upmix"]
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 2 and "HC upmix" in lines[1] and "using released kernels" in lines[1]
+
+
+def test_each_stream_width_gets_its_own_check(monkeypatch, capsys):
+    """The write-norm compiles per stream width: Qwen4-35B-A3B's 2048 is checked at 2048, not at Flash Next's 2560."""
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
+    widths = []
+    def check(candidate, device, dims=2560):
+        widths.append(dims)
+        return dims == 2560
+    monkeypatch.setattr(hc_check, "_check", check)
+    device = torch.device("cuda", 0)
+    assert _hc_fuser(device) is not None and _hc_fuser(device, dims=2560) is not None
+    assert _hc_fuser(device, dims=2048) is None and _hc_fuser(device, dims=2048) is None
+    assert widths == [2560, 2048]
