@@ -1,7 +1,7 @@
 """Qwen4-35B-A3B on the fork against transformers' Qwen4 decoder, teacher-forced (playbook 4.5-4.7; PLAN W0/W1).
 
-    python tools/qwen4_golden.py reference MODEL REF.npz [--long]   # CPU, where transformers has qwen4_exp
-    python tools/qwen4_golden.py engine MODEL REF.npz OUT.npz         # GPU, in the serving image (W1)
+    python tools/qwen4_golden.py reference MODEL REF.npz [--long] [--fp32] [--layers 0,3,39]   # CPU
+    python tools/qwen4_golden.py engine MODEL REF.npz OUT.npz [--layers 0,3,39]  # GPU, in the serving image (W1)
     python tools/qwen4_golden.py compare REF.npz OUT.npz              # anywhere: numpy only
 
 ``reference`` renders three prompts (chat, a tool call, code; ``--long`` adds a document of about 3,000 tokens that
@@ -15,6 +15,11 @@ layer 0 and after the last layer ([T, streams x hidden]), and each row's top-20 
 streams, then whole, for the last streams and the logits. ``compare`` reports, per prompt, the streams' relative
 error (layer 0 and last) and top-1 agreement. It also reports KL(reference || engine) over the reference's top 20,
 with each side's log-probabilities exact through its logsumexp.
+
+``--fp32`` runs the reference with float32 weights and activations (the same decoded values, no bf16 rounding of
+either): the yardstick for how far a bf16 forward, transformers' or the engine's, drifts on its own. ``--layers``
+also keeps the streams after each listed layer (``{name}.L{i}``), on both sides, so ``compare`` shows where two
+forwards part.
 """
 
 from __future__ import annotations
@@ -95,10 +100,10 @@ class Checkpoint:
 class ShardRows:
     """``nn.Embedding``'s face over the n-gram table's shards (FP8 with one scale, or BF16), read row by row."""
 
-    def __init__(self, ck: Checkpoint, base: str) -> None:
+    def __init__(self, ck: Checkpoint, base: str, dtype=None) -> None:
         import torch
 
-        self.ck, self.base = ck, base
+        self.ck, self.base, self.dtype = ck, base, dtype or torch.bfloat16
         self.shards = sorted((n for n in ck.where if n.startswith(base + ".shard_") and n.endswith(".weight")),
                              key=lambda n: int(n[len(base) + 7:-len(".weight")]))
         self.per = ck.raw(self.shards[0]).shape[0]
@@ -113,7 +118,7 @@ class ShardRows:
         rows = {}
         for i in set(flat):
             t = self.ck.raw(self.shards[i // self.per])[i % self.per]
-            rows[i] = (t.float() * self.scale).to(torch.bfloat16)
+            rows[i] = (t.float() * self.scale).to(self.dtype)
         return torch.stack([rows[i] for i in flat]).view(*ids.shape, -1)
 
 
@@ -128,19 +133,21 @@ def _text_config(model: Path):
     return cfg
 
 
-def _layer(cfg, ck: Checkpoint, prefix: str, i: int):
-    """transformers' decoder layer ``i`` in bf16, its weights from the checkpoint; its n-gram rows read on demand."""
+def _layer(cfg, ck: Checkpoint, prefix: str, i: int, dtype=None):
+    """transformers' decoder layer ``i`` in ``dtype`` (bf16), its weights from the checkpoint; its n-gram rows read on
+    demand."""
 
     import torch
     from transformers.models.qwen4_exp import modeling_qwen4_exp as M
 
+    dtype = dtype or torch.bfloat16
     with torch.device("meta"):
         layer = M.Qwen4ExpTextDecoderLayer(cfg, i)
     base = f"{prefix}layers.{i}."
     if layer.ple is not None:                         # the 20 GB table: never allocated, its shards read by row
         emb = layer.ple.ple_embedding
         del emb.ngram_embedding
-    layer = layer.to_empty(device="cpu").to(torch.bfloat16)
+    layer = layer.to_empty(device="cpu").to(dtype)
     state = {}
     for key in layer.state_dict():
         if key.startswith("mlp.experts."):
@@ -153,8 +160,8 @@ def _layer(cfg, ck: Checkpoint, prefix: str, i: int):
         state["mlp.experts.gate_up_proj"] = ck.raw(mlp + "gate_up_proj")
         state["mlp.experts.down_proj"] = ck.raw(mlp + "down_proj")
     else:
-        gu = torch.empty((e, 2 * cfg.moe_intermediate_size, cfg.hidden_size), dtype=torch.bfloat16)
-        dn = torch.empty((e, cfg.hidden_size, cfg.moe_intermediate_size), dtype=torch.bfloat16)
+        gu = torch.empty((e, 2 * cfg.moe_intermediate_size, cfg.hidden_size), dtype=dtype)
+        dn = torch.empty((e, cfg.hidden_size, cfg.moe_intermediate_size), dtype=dtype)
         for x in range(e):
             gu[x] = torch.cat([ck.weight(f"{mlp}{x}.gate_proj"), ck.weight(f"{mlp}{x}.up_proj")])
             dn[x] = ck.weight(f"{mlp}{x}.down_proj")
@@ -171,13 +178,14 @@ def _layer(cfg, ck: Checkpoint, prefix: str, i: int):
                                                                    emb.ple_layer_index, emb.seed))
             emb.ngram_heads_vocab_sizes.copy_(torch.tensor(emb.head_vocab_sizes, dtype=torch.long))
             emb.ngram_heads_offsets.copy_(torch.tensor(emb.head_offsets, dtype=torch.long))
-        emb.ngram_embedding = ShardRows(ck, base + "ple.ple_embedding.ngram_embedding")
+        emb.ngram_embedding = ShardRows(ck, base + "ple.ple_embedding.ngram_embedding", dtype)
     elif missing:
         raise ValueError(f"layer {i}: no checkpoint tensors for {sorted(missing)}")
     return layer
 
 
-def reference(model: str, out: str, long: bool) -> None:
+def reference(model: str, out: str, long: bool, fp32: bool = False, layers: list[int] | None = None) -> None:
+    import torch
     from tokenizers import Tokenizer
 
     from tensorfold.cuda.server import ChatTemplate
@@ -187,19 +195,23 @@ def reference(model: str, out: str, long: bool) -> None:
     tok, template = Tokenizer.from_file(str(view / "tokenizer.json")), ChatTemplate(view)
     seqs = {name: tok.encode(template.render(m, tools=t, enable_thinking=False), add_special_tokens=False).ids
             for name, (m, t) in prompts(long).items()}
-    np.savez(out, names=np.array(list(seqs)), **run_reference(Path(model), seqs))
+    np.savez(out, names=np.array(list(seqs)),
+             **run_reference(Path(model), seqs, torch.float32 if fp32 else torch.bfloat16, layers or []))
     print(f"saved {out}")
 
 
-def run_reference(root: Path, seqs: dict[str, list[int]]) -> dict[str, np.ndarray]:
-    """transformers' forward of each id list, a layer at a time: ids, layer 0's and the last layer's streams, top-20
-    logits and logsumexp by row."""
+def run_reference(root: Path, seqs: dict[str, list[int]], dtype=None, layers: list[int] | None = None
+                  ) -> dict[str, np.ndarray]:
+    """transformers' forward of each id list in ``dtype`` (bf16), a layer at a time: ids, layer 0's and the last
+    layer's streams (and each of ``layers``'), top-20 logits and logsumexp by row."""
 
     import torch
     from transformers.models.qwen4_exp import modeling_qwen4_exp as M
 
+    dtype = dtype or torch.bfloat16
     cfg = _text_config(root)
     ck = Checkpoint(root)
+    kept = {0, cfg.num_hidden_layers - 1, *(layers or [])}
     prefix = next(p for p in ("model.language_model.", "model.") if ck.has(p + "embed_tokens.weight"))
 
     class Lazy(torch.nn.Module):
@@ -210,21 +222,21 @@ def run_reference(root: Path, seqs: dict[str, list[int]]) -> dict[str, np.ndarra
             self.i, self.keep = i, keep
 
         def forward(self, hidden_states, **kw):
-            y = _layer(cfg, ck, prefix, self.i)(hidden_states, **kw)
-            if self.i in (0, cfg.num_hidden_layers - 1):
+            y = _layer(cfg, ck, prefix, self.i, dtype)(hidden_states, **kw)
+            if self.i in kept:
                 self.keep[self.i] = y[0].float().numpy()
             print(f"  layer {self.i}", flush=True)
             return y
 
     with torch.device("meta"):
         net = M.Qwen4ExpTextModel(cfg)
-    net.embed_tokens = torch.nn.Embedding.from_pretrained(ck.raw(prefix + "embed_tokens.weight").to(torch.bfloat16))
+    net.embed_tokens = torch.nn.Embedding.from_pretrained(ck.raw(prefix + "embed_tokens.weight").to(dtype))
     net.rotary_emb = M.Qwen4ExpTextRotaryEmbedding(config=cfg)
-    mixer = M.Qwen4ExpTextGatedResidual(cfg, use_combine=False).to(torch.bfloat16)
+    mixer = M.Qwen4ExpTextGatedResidual(cfg, use_combine=False).to(dtype)
     mixer.load_state_dict({k: ck.weight(prefix + "hyper_connection_mixer." + k.removesuffix(".weight"))
                            for k in mixer.state_dict()})
     net.hyper_connection_mixer = mixer
-    head = ck.weight("lm_head").to(torch.bfloat16)
+    head = ck.weight("lm_head").to(dtype)
     saved = {}
     for name, ids in seqs.items():
         keep: dict[int, np.ndarray] = {}
@@ -232,15 +244,16 @@ def run_reference(root: Path, seqs: dict[str, list[int]]) -> dict[str, np.ndarra
         print(f"{name}: {len(ids)} tokens", flush=True)
         with torch.no_grad():
             h = net(input_ids=torch.tensor([ids]), use_cache=False).last_hidden_state[0]
-            logits = (h.to(torch.bfloat16) @ head.t()).float()
+            logits = (h.to(dtype) @ head.t()).float()
         top = logits.topk(TOP, dim=-1)
         saved |= {f"{name}.ids": np.array(ids, dtype=np.int64), f"{name}.layer0": keep[0],
                   f"{name}.last": keep[cfg.num_hidden_layers - 1], f"{name}.top_ids": top.indices.numpy(),
                   f"{name}.top_logits": top.values.numpy(), f"{name}.lse": torch.logsumexp(logits, -1).numpy()}
+        saved |= {f"{name}.L{i}": keep[i] for i in sorted(set(layers or []))}
     return saved
 
 
-def engine(model: str, ref: str, out: str) -> None:
+def engine(model: str, ref: str, out: str, layers: list[int] | None = None) -> None:
     from dataclasses import replace
 
     import torch
@@ -257,7 +270,9 @@ def engine(model: str, ref: str, out: str) -> None:
     with torch.no_grad():
         for name in z["names"]:
             ids = z[f"{name}.ids"].tolist()
-            for tag, ww in (("layer0", replace(w, layers=w.layers[:1])), ("last", w)):
+            passes = [("layer0", replace(w, layers=w.layers[:1]))]
+            passes += [(f"L{i}", replace(w, layers=w.layers[:i + 1])) for i in sorted(set(layers or []))]
+            for tag, ww in [*passes, ("last", w)]:
                 e.reset()
                 streams, tops, vals, lses = [], [], [], []
                 for s in range(0, len(ids), 16):
@@ -288,6 +303,11 @@ def compare(ref: str, got: str) -> dict:
             x, y = a[f"{name}.{tag}"].astype(np.float64), b[f"{name}.{tag}"].astype(np.float64)
             rel = np.linalg.norm(x - y, axis=-1) / np.maximum(np.linalg.norm(x, axis=-1), 1e-30)
             row[tag] = {"rel_mean": float(rel.mean()), "rel_max": float(rel.max())}
+        for key in sorted((k for k in a.files if k.startswith(f"{name}.L") and k in b.files),
+                          key=lambda k: int(k.rsplit(".L", 1)[1])):
+            x, y = a[key].astype(np.float64), b[key].astype(np.float64)
+            rel = np.linalg.norm(x - y, axis=-1) / np.maximum(np.linalg.norm(x, axis=-1), 1e-30)
+            row.setdefault("layers", {})[key.rsplit(".", 1)[1]] = float(rel.mean())
         top1 = a[f"{name}.top_ids"][:, 0] == b[f"{name}.top_ids"][:, 0]
         ids = a[f"{name}.top_ids"]
         p_log = a[f"{name}.top_logits"] - a[f"{name}.lse"][:, None]
@@ -306,6 +326,8 @@ def compare(ref: str, got: str) -> dict:
         print(f"{name}: {row['rows']} rows, layer0 rel {row['layer0']['rel_mean']:.2e} "
               f"(max {row['layer0']['rel_max']:.2e}), last rel {row['last']['rel_mean']:.2e}, "
               f"top-1 {row['top1']:.1%}, KL {row['kl_mean']:.4f} (max {row['kl_max']:.3f})")
+        if "layers" in row:
+            print(f"{name}: by layer, rel " + " ".join(f"{k} {v:.2e}" for k, v in row["layers"].items()))
     return report
 
 
@@ -316,18 +338,21 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("model")
     r.add_argument("out")
     r.add_argument("--long", action="store_true")
+    r.add_argument("--fp32", action="store_true")
+    r.add_argument("--layers", type=lambda t: [int(x) for x in t.split(",")], default=[])
     g = sub.add_parser("engine")
     g.add_argument("model")
     g.add_argument("ref")
     g.add_argument("out")
+    g.add_argument("--layers", type=lambda t: [int(x) for x in t.split(",")], default=[])
     c = sub.add_parser("compare")
     c.add_argument("ref")
     c.add_argument("got")
     a = p.parse_args(argv)
     if a.cmd == "reference":
-        reference(a.model, a.out, a.long)
+        reference(a.model, a.out, a.long, a.fp32, a.layers)
     elif a.cmd == "engine":
-        engine(a.model, a.ref, a.out)
+        engine(a.model, a.ref, a.out, a.layers)
     else:
         compare(a.ref, a.got)
 
