@@ -134,6 +134,28 @@ def test_plan_groups_pairs_by_expert(rows, prefill, tile):
     assert plan.members.tolist() == want_members
 
 
+@pytest.mark.parametrize("rows,prefill", [(23, False), (23, True), (300, True), (1500, True)])
+def test_the_plan_skips_picks_outside_the_experts(rows, prefill):
+    """A pick outside [0, E) joins no expert and writes nothing (upstream #4128): the Triton top-k picks BLOCK (1,024
+    for 512 experts) for a row of NaN logits, one past the plan's shared counts."""
+
+    slots, e = 7, 50
+    g = torch.Generator().manual_seed(4128)
+    picks = torch.stack([torch.randperm(e, generator=g)[:slots] for _ in range(rows)]).to(torch.int32)
+    picks[1] = 1024                                            # an all-NaN router row
+    picks[rows // 2, 2], picks[-1, 0] = -1, e
+    plan = experts.Plan(rows, slots, e, DEV, prefill=prefill)
+    plan.members.fill_(-7)
+    experts.route(picks.to(DEV), plan)
+    torch.cuda.synchronize()
+    want_items, want_members, _ = want_plan(picks, e, plan.tile)
+    n = int(plan.counts[0])
+    assert n == len(want_items) and int(plan.counts[1]) == len({v for v in picks.reshape(-1).tolist() if 0 <= v < e})
+    assert plan.items[:n].tolist() == want_items
+    assert plan.members[:len(want_members)].tolist() == want_members
+    assert set(plan.members[len(want_members):].tolist()) == {-7}
+
+
 @pytest.mark.parametrize("case", CASES)
 def test_a_pairs_bits_never_depend_on_its_item(case):
     """A prompt plan grouped in items of 16 pairs and of 64 gives every pair the same bits."""
