@@ -19,8 +19,7 @@ pytest.importorskip("triton")          # the CUDA weights import their triton ke
 
 import torch  # noqa: E402
 
-from tensorfold.families import detect  # noqa: E402
-from tensorfold.families import qwen4_exp  # noqa: E402
+from tensorfold.families import detect, qwen4_exp  # noqa: E402
 from tensorfold.families.qwen4_exp.cuda import gdn  # noqa: E402
 from tensorfold.families.qwen4_exp.cuda.weights import Config  # noqa: E402
 
@@ -218,10 +217,11 @@ def test_radixarks_layout_loads_with_its_fp8_table_and_mtp_head(tmp_path, cpu_lo
     """model.language_model.* layers, top-level lm_head and mtp.*, BF16 MTP experts as one gate_up_proj stack, and
     the n-gram table as e4m3 rows with one F32 scale (``ngram_embedding.weight_scale``, shape [1])."""
 
+    import numpy as np
+    from safetensors import safe_open
+
     from tensorfold.cuda.nvfp4.format import e4m3
     from tensorfold.families.qwen4_exp.host_table import FP8Table
-
-    import numpy as np
 
     d = write(tmp_path / "t", nk=16, nv=32, prefix="model.language_model.", ple_fp8=True, model_type="qwen4_moe")
     w = cpu_loader(d)
@@ -233,8 +233,6 @@ def test_radixarks_layout_loads_with_its_fp8_table_and_mtp_head(tmp_path, cpu_lo
     got = table.gather(ids)
     index = json.loads((d / "model.safetensors.index.json").read_text())["weight_map"]
     name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
-    from safetensors import safe_open
-
     with safe_open(str(d / index[name]), framework="pt") as f:
         codes = f.get_tensor(name).view(torch.uint8).numpy()[ids]
     want = torch.from_numpy(e4m3(codes) * np.float32(0.0025)).to(torch.bfloat16).view(torch.int16).numpy()
