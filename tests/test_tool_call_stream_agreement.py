@@ -21,8 +21,7 @@ FIRST = "<tool_call>\n<function=lookup>\n<parameter=q>\nfast cars\n</parameter>\
 SECOND = "<tool_call>\n<function=lookup>\n<parameter=q>\nslow trains\n</parameter>\n</function>\n</tool_call>"
 JUNK_BETWEEN = ("<tool_call>\n<function=lookup>\n<parameter=q>\nfast cars\n</parameter>\nnote\n<parameter=w>\nlater\n"
                 "</parameter>\n</function>\n</tool_call>")
-MALFORMED = {"note-before-closer": FIRST + "note\n</tool_call>\n" + SECOND, "no-closer": FIRST + "\n" + SECOND,
-             "junk-between-parameters": JUNK_BETWEEN + SECOND}
+MALFORMED = {"note-before-closer": FIRST + "note\n</tool_call>\n" + SECOND, "no-closer": FIRST + "\n" + SECOND}
 
 
 class TextEngine:
@@ -90,6 +89,27 @@ def test_a_streamed_client_gets_the_real_call_after_a_malformed_envelope(tmp_pat
     _, _, calls = client(tmp_path, text, stream=True)
     assert calls[-1] == ("lookup", '{"q":"slow trains"}')
     assert [c for c in client(tmp_path, text, stream=False)[2] if c == ("lookup", '{"q":"slow trains"}')]
+
+
+@pytest.mark.parametrize("step", [1, 7, 10_000])
+def test_text_between_parameters_is_skipped_as_the_final_parse_skips_it(tmp_path, step):
+    # the final parse keeps the parameters after the stray text, so the stream must too, or a streamed client gets
+    # the call without them and the handler, having streamed the call, never corrects it
+    text = JUNK_BETWEEN + SECOND
+    both = [("lookup", '{"q":"fast cars","w":"later"}'), ("lookup", '{"q":"slow trains"}')]
+    assert streamed(text, step=step) == both
+    assert client(tmp_path, text, stream=True)[2] == client(tmp_path, text, stream=False)[2] == both
+
+
+@pytest.mark.parametrize("step", [1, 10_000])
+def test_a_parameter_tag_that_cannot_parse_is_skipped(tmp_path, step):
+    text = FIRST.removesuffix("</function>") + "<parameter=\nbad>\nx\n</parameter>\n</function>\n</tool_call>"
+    assert streamed(text, step=step) == client(tmp_path, text, stream=False)[2]
+
+
+def test_a_new_call_before_any_tag_still_ends_the_envelope():
+    text = FIRST.removesuffix("</function>") + "note\n" + SECOND
+    assert streamed(text, step=1) == [("lookup", '{"q":"fast cars"}'), ("lookup", '{"q":"slow trains"}')]
 
 
 @pytest.mark.parametrize("rest, arguments", [

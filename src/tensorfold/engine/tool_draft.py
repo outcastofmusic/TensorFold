@@ -244,6 +244,9 @@ class ToolCallProposer:
 
 
 
+_TAG = re.compile(r"<parameter=|</function>")
+
+
 def _more_tag(rest: str) -> bool:
     """Whether ``rest``, inside a call after its last tag, may still become ``</function>`` or a ``<parameter=``
     tag: blank, a prefix of either, or a parameter tag whose name is still arriving."""
@@ -366,7 +369,16 @@ class ToolCallStreamer:
                     continue
                 if _more_tag(rest):
                     break
-                # the parser rejects this envelope: its rest is text, and the next call still streams (upstream #6106)
+                # text between tags: the final parse skips it and keeps the parameters after it, so the stream skips
+                # it too. A new <tool_call> before any tag ends this envelope, and that call still streams (#6106)
+                skip = len(rest) - len(rest.lstrip()) + 1      # past a tag here that did not parse, or it loops
+                tag = _TAG.search(rest, skip)
+                call = rest.find(_OPEN)
+                if tag is not None and (call < 0 or tag.start() < call):
+                    self.pos += tag.start()
+                    continue
+                if call < 0 and not finished:
+                    break                                   # a tag may still come
                 out.append(self._args("}" if self.args_open else "{}"))
                 self.prose = self.pos
                 self.state = "outside"
