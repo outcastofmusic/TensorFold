@@ -28,14 +28,22 @@ def text_dir(model_dir: Path) -> Path:
     """The folder the server reads tokenizer.json, tokenizer_config.json and chat_template.jinja from (with config.json
     and generation_config.json beside them): the checkpoint's own, or, where only ``tokenizer-compat/`` has them
     (Qwen4-35B-A3B, whose main tokenizer is tiktoken with remote code), a folder of links to those files and the
-    checkpoint's configs. The view sits under the user's cache, since the checkpoint mounts read-only."""
+    checkpoint's configs. The view sits under the user's cache, since the checkpoint mounts read-only.
+
+    A checkpoint with a tokenizer.json but no chat template and no tokenizer-compat/ (Mia-AiLab's EXL3 v2 Qwen4
+    packs) borrows a sibling checkpoint's tokenizer-compat/ whose tokenizer.json has the same bytes as its own: the
+    same tokenizer, so the same template and special tokens."""
 
     import hashlib
     import os
 
     model_dir = Path(model_dir)
     compat = model_dir / "tokenizer-compat"
-    if (model_dir / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+    if (model_dir / "tokenizer.json").is_file() and not _has_template(model_dir) and not compat.is_dir():
+        compat = _sibling_compat(model_dir) or compat
+    elif (model_dir / "tokenizer.json").is_file():
+        return model_dir
+    if not (compat / "tokenizer.json").is_file():
         return model_dir
     key = hashlib.sha256(str(model_dir.resolve()).encode()).hexdigest()[:16]
     view = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tensorfold" / "qwen4-text" / key
@@ -49,6 +57,26 @@ def text_dir(model_dir: Path) -> Path:
         if source.is_file():
             target.symlink_to(source.resolve())
     return view
+
+
+def _has_template(model_dir: Path) -> bool:
+    import json
+
+    config = model_dir / "tokenizer_config.json"
+    return ((model_dir / "chat_template.jinja").is_file()
+            or (config.is_file() and "chat_template" in json.loads(config.read_text())))
+
+
+def _sibling_compat(model_dir: Path) -> Path | None:
+    """The first sibling folder's tokenizer-compat/ whose tokenizer.json matches ``model_dir``'s byte for byte."""
+
+    own = (model_dir / "tokenizer.json").read_bytes()
+    for sibling in sorted(model_dir.resolve().parent.iterdir()):
+        compat = sibling / "tokenizer-compat"
+        if (sibling != model_dir.resolve() and (compat / "tokenizer.json").is_file()
+                and (compat / "chat_template.jinja").is_file() and (compat / "tokenizer.json").read_bytes() == own):
+            return compat
+    return None
 
 
 def __getattr__(name: str) -> Any:

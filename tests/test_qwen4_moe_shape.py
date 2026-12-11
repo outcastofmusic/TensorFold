@@ -8,6 +8,7 @@ b9ce18a6 and RadixArk/Qwen4-35B-A3B-NVFP4 b5e5f103, without their layer lists (b
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -165,6 +166,55 @@ def test_the_text_files_come_from_tokenizer_compat(tmp_path, monkeypatch):
         assert (view / name).read_text() == (source / name).read_text(), name
     (compat / "chat_template.jinja").write_text("changed")
     assert qwen4_exp.text_dir(q4) == view and (view / "chat_template.jinja").read_text() == "changed"
+
+
+def test_a_pack_without_a_template_borrows_a_siblings_compat_files(tmp_path, monkeypatch):
+    """W1 2026-12-11: Mia's EXL3 v2 pack ships Qwen4's tokenizer.json and the tiktoken tokenizer_config.json, with no
+    chat template and no tokenizer-compat/, and its boot died on KeyError 'chat_template'. A sibling checkpoint's
+    tokenizer-compat/ serves when its tokenizer.json has the same bytes; one with another tokenizer does not."""
+
+    from tensorfold.cuda.chat_template import ChatTemplate
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    models = tmp_path / "models"
+    other = checkpoint(models / "a-other", "qwen4_moe", QWEN4)
+    (other / "tokenizer-compat").mkdir()
+    for name, text in (("tokenizer.json", '{"other": 1}'), ("tokenizer_config.json", "{}"),
+                       ("chat_template.jinja", "wrong")):
+        (other / "tokenizer-compat" / name).write_text(text)
+    donor = checkpoint(models / "b-radixark", "qwen4_moe", QWEN4)
+    (donor / "tokenizer-compat").mkdir()
+    for name, text in (("tokenizer.json", '{"t": 1}'), ("tokenizer_config.json", '{"eos_token": "<|im_end|>"}'),
+                       ("chat_template.jinja", "{% for m in messages %}{{ m.content }}{% endfor %}")):
+        (donor / "tokenizer-compat" / name).write_text(text)
+    pack = checkpoint(models / "c-exl3", "qwen4_moe", QWEN4)
+    (pack / "tokenizer.json").write_text('{"t": 1}')
+    (pack / "tokenizer_config.json").write_text('{"tokenizer_class": "Qwen4Tokenizer"}')
+
+    view = qwen4_exp.text_dir(pack)
+    assert view != pack
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        assert (view / name).resolve() == (donor / "tokenizer-compat" / name).resolve(), name
+    assert (view / "config.json").resolve() == (pack / "config.json").resolve()
+    template = ChatTemplate(view)
+    assert template.specials == {"eos_token": "<|im_end|>"}
+    assert template.template.render(messages=[{"content": "hi"}]) == "hi"
+
+    (pack / "tokenizer.json").write_text('{"t": 2}')                  # no sibling has this tokenizer
+    assert qwen4_exp.text_dir(pack) == pack
+
+
+def test_mias_real_pack_gets_qwen4s_template(tmp_path, monkeypatch):
+    from tensorfold.cuda.chat_template import ChatTemplate
+
+    pack = Path(os.environ.get("QWEN4_MODELS", Path.home() / "models")) / "Qwen4-35B-A3B-EXL3-v2-16GB-mia"
+    if not (pack / "tokenizer.json").is_file():
+        pytest.skip(f"no {pack}")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    view = qwen4_exp.text_dir(pack)
+    assert (view / "chat_template.jinja").resolve().parent.name == "tokenizer-compat"
+    prompt = ChatTemplate(view).render([{"role": "user", "content": "hi"}], tools=None, enable_thinking=False)
+    assert "<|im_start|>user" in prompt
 
 
 def test_the_family_app_reads_the_text_folder(tmp_path, monkeypatch):
