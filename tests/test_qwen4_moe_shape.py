@@ -237,3 +237,30 @@ def test_radixarks_layout_loads_with_its_fp8_table_and_mtp_head(tmp_path, cpu_lo
         codes = f.get_tensor(name).view(torch.uint8).numpy()[ids]
     want = torch.from_numpy(e4m3(codes) * np.float32(0.0025)).to(torch.bfloat16).view(torch.int16).numpy()
     assert np.array_equal(got.view(np.int16), want)
+
+
+@pytest.mark.parametrize("rows", [False, True], ids=["128x128", "1x64"])
+def test_fp8_dense_layers_and_head_take_their_block_from_the_scale_shape(tmp_path, cpu_loader, rows):
+    """Our Qwen4 requantization (QUANT.md C1) stores dense layers and the head as e4m3 with a scale a row and 64 inputs,
+    [n, K/64]; Qwen's own block FP8 stores one per 128x128 block. The loader reads either from the shape alone, and
+    each matrix keeps its stored scales a (row, 64 inputs) group."""
+
+    from safetensors import safe_open
+
+    from tensorfold.cuda.nvfp4.linear import Fp8BlockLinear
+    from tensorfold.families.qwen4_exp.cuda.weights import fp8_block
+
+    d = write(tmp_path / "t", nk=16, nv=32, hidden=512, prefix="model.language_model.", model_type="qwen4_moe",
+              fp8block=True, fp8rows=rows)
+    w = cpu_loader(d)
+    g = w.layers[0].gdn
+    index = json.loads((d / "model.safetensors.index.json").read_text())["weight_map"]
+    for name, got in (("lm_head", w.head), ("model.language_model.layers.0.linear_attn.out_proj", g.out)):
+        with safe_open(str(d / index[name + ".weight"]), framework="pt") as f:
+            codes, scale = f.get_tensor(name + ".weight"), f.get_tensor(name + ".weight_scale_inv")
+        n, k = codes.shape
+        assert fp8_block(scale, n, k) == ((1, 64) if rows else (128, 128))
+        assert isinstance(got, Fp8BlockLinear) and (got.n, got.k) == (n, k)
+        want = scale if rows else scale.repeat_interleave(128, 0)[:n].repeat_interleave(2, 1)
+        assert torch.equal(got.scale_rows(), want.float())
+    assert w.head.lane

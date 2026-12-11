@@ -25,8 +25,16 @@ def _plain(name: str, w: torch.Tensor) -> torch.Tensor:
 
     if w.dtype not in _PLAIN:
         raise ValueError(f"{name}: {str(w.dtype).removeprefix('torch.')} weights without a scale this loader reads; "
-                         "Flash Next reads its non-expert linears as bf16, MXFP8 or 128x128-block FP8")
+                         "Flash Next reads its non-expert linears as bf16, MXFP8 or 128x128- or 1x64-block FP8")
     return w
+
+
+def fp8_block(scale_inv: torch.Tensor, n: int, k: int) -> tuple[int, int]:
+    """An FP8 linear's scale block from its ``weight_scale_inv`` shape: [n, K/64] is a scale a row and 64 inputs
+    (our requantized Qwen4 dense layers and head, amax/448 round to nearest), else 128x128 blocks. The two shapes never
+    coincide: [ceil(n/128), K/128] has half the columns."""
+
+    return (1, 64) if tuple(scale_inv.shape) == (n, k // 64) else (128, 128)
 
 
 def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: tuple[int, int] | None = None,
@@ -99,7 +107,8 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
                 raise ValueError(f"{name}: block-scaled FP8 is read on one GPU only (--tp 1)")
             from tensorfold.cuda.nvfp4.linear import Fp8BlockLinear
 
-            return w, ("block", Fp8BlockLinear.column_scales(raw(name + ".weight_scale_inv"), *w.shape))
+            s = raw(name + ".weight_scale_inv")
+            return w, ("block", Fp8BlockLinear.column_scales(s, *w.shape, fp8_block(s, *w.shape)))
         s = raw(name + ".weight_scale") if w.dtype == torch.float8_e4m3fn else None
         if s is not None and s.dtype != torch.uint8:
             raise ValueError(f"{name}: FP8 with a per-tensor scale; Flash Next reads MXFP8 (a scale every 32 inputs)")
@@ -212,7 +221,8 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
             return _plain(name, w).to(torch.bfloat16)
         from tensorfold.cuda.nvfp4.linear import Fp8BlockLinear
 
-        cols = Fp8BlockLinear.column_scales(raw(name + ".weight_scale_inv"), *full.shape)
+        s = raw(name + ".weight_scale_inv")
+        cols = Fp8BlockLinear.column_scales(s, *full.shape, fp8_block(s, *full.shape))
         if index is not None:
             cols = cols.index_select(0, index)
         out = torch.empty(w.shape, dtype=torch.bfloat16, device=w.device)
@@ -414,8 +424,8 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
 
             from tensorfold.cuda.nvfp4.linear import Fp8BlockLinear
 
-            head = replace(Fp8BlockLinear.from_checkpoint(raw("lm_head.weight"), raw("lm_head.weight_scale_inv")),
-                           lane=True)
+            codes, s = raw("lm_head.weight"), raw("lm_head.weight_scale_inv")
+            head = replace(Fp8BlockLinear.from_checkpoint(codes, s, fp8_block(s, *codes.shape)), lane=True)
         elif cfg.quant == "modelopt":
             head = b16_rows(weight_bf16("lm_head")[rank * vl:(rank + 1) * vl])
         else:
