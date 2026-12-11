@@ -289,8 +289,7 @@ def _parse_tool_call_payload(block: str, schemas: dict[str, dict[str, Any]] | No
         if not name_text:
             raise ValueError("tool_call is missing a function name")
         arguments = _tool_json_object(arguments)
-        if complete:
-            json.dumps(arguments, allow_nan=False)
+        json.dumps(arguments, allow_nan=False)      # NaN or Infinity read as JSON: no client parses it (upstream #4378)
         return name_text, arguments
 
     match = _TOOL_FUNCTION_BLOCK_RE.match(block)
@@ -402,18 +401,19 @@ def _namespace(m: re.Match[str]) -> str:
 _DATA_CLOSERS = {"value": re.compile(r"</arg_value>", re.IGNORECASE), "key": re.compile(r"</arg_key>", re.IGNORECASE),
                  "parameter": re.compile(r"</parameter>", re.IGNORECASE)}
 _JSON_LED_RE = re.compile(r"\s*[{\[]")
+_JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?', re.DOTALL)     # one that never closes runs to the end
 
 
 @functools.cache
 def _inside_call(opener: re.Pattern[str], json_led: bool) -> re.Pattern[str]:
-    """What ``opened_before`` stops at: a JSON string (in a JSON-led payload), a data span's opener, or ``opener``."""
+    """What ``_opened_before`` stops at: a JSON string (in a JSON-led payload), a data span's opener, or ``opener``."""
 
-    strings = r'(?P<string>"[^"\\]*(?:\\.[^"\\]*)*"?)|' if json_led else ""
+    strings = rf"(?P<string>{_JSON_STRING_RE.pattern})|" if json_led else ""
     return re.compile(rf"{strings}(?P<value>(?i:<arg_value>))|(?P<key>(?i:<arg_key>))|"
                       rf"(?P<parameter>(?i:<parameter=)[^>]*>)|(?P<opener>{opener.pattern})", opener.flags | re.DOTALL)
 
 
-def opened_before(text: str, at: int, end: int, opener: re.Pattern[str] = _CALL_OPEN_RE,
+def _opened_before(text: str, at: int, end: int, opener: re.Pattern[str] = _CALL_OPEN_RE,
                   quoted: Quoted | None = None) -> int | None:
     """Where an ``opener`` of the same family starts between ``at`` (past an opener) and ``end`` (the closer that
     would pair with it), or None. That nearer opener owns the closer, and the earlier one never closed: it is text
@@ -439,13 +439,48 @@ def opened_before(text: str, at: int, end: int, opener: re.Pattern[str] = _CALL_
     return None
 
 
+def _json_closer(text: str, at: int, closers: list[tuple[int, int]], e: int) -> int:
+    """The index in ``closers`` (spans in order, ``e`` the first past ``at``) of the closer that ends a payload
+    starting at ``at``: ``e``, or for a payload led by ``{`` or ``[`` the first closer outside its JSON strings
+    (upstream #4378). ``len(closers)`` when a string holds every one left."""
+
+    if e == len(closers) or (lead := _JSON_LED_RE.match(text, at, closers[e][0])) is None:
+        return e
+    pos = lead.end()
+    while e < len(closers) and (quote := text.find('"', pos, closers[e][0])) >= 0:
+        pos = _JSON_STRING_RE.match(text, quote).end()
+        while e < len(closers) and closers[e][0] < pos:
+            e += 1
+    return e
+
+
+def call_close(text: str, at: int, closers: list[tuple[int, int]], e: int,
+               opener: re.Pattern[str] = _CALL_OPEN_RE, quoted: Quoted | None = None, *,
+               json_strings: bool = True) -> tuple[int, int | None]:
+    """(the index in ``closers``, spans in order and ``e`` the first past ``at``, of the closer that ends the payload
+    starting at ``at``, else ``len(closers)``; where a nearer ``opener`` before that closer starts, else None).
+
+    With ``json_strings`` a JSON-led payload's closer is the first outside its strings (upstream #4378). Openers
+    before the first closer are looked for first, so a run of stray openers is read once: the JSON scan to a later
+    closer runs only for a payload without one."""
+
+    first = closers[e][0] if e < len(closers) else len(text)
+    nearer = _opened_before(text, at, first, opener, quoted)
+    close = e if nearer is not None or not json_strings else _json_closer(text, at, closers, e)
+    if close == e:
+        return close, nearer
+    return close, _opened_before(text, at, closers[close][0] if close < len(closers) else len(text), opener, quoted)
+
+
 def _pairs(text: str, opener: re.Pattern[str], closer: re.Pattern[str],
            key=lambda m: "", quoted: Quoted | None = None, *,
-           nearest: bool = False) -> list[tuple[re.Match[str], int, int]]:
+           nearest: bool = False, json_strings: bool = False) -> list[tuple[re.Match[str], int, int]]:
     """(opener match, closer start, closer end) of each block that runs from an ``opener`` match to the first
     ``closer`` match after it with the same ``key``, in order; an opener inside an earlier block is part of it, and
     with ``quoted`` one in Markdown code is prose (upstream #3588). With ``nearest``, a closer belongs to the nearest
-    opener before it (``opened_before``), and an earlier opener without a closer of its own is text (upstream #6031).
+    opener before it (``_opened_before``), and an earlier opener without a closer of its own is text (upstream #6031).
+    With ``json_strings`` too, a JSON-led payload ends at its first closer outside a string (``call_close``), and one
+    whose string never closes holds the rest of the reply.
 
     This is what the lazy regex ``opener\\s*(.*?)\\s*closer`` found (upstream #913), but that regex searched the rest
     of the reply again from every opener without a closer: 2,000 of them in 1 MB took 10 s, holding the GIL. Here
@@ -466,22 +501,27 @@ def _pairs(text: str, opener: re.Pattern[str], closer: re.Pattern[str],
             e += 1
         passed[name] = e
         if e < len(spans):
-            if nearest and (nearer := opened_before(text, m.end(), spans[e][0], opener, quoted)) is not None:
+            close, nearer = (call_close(text, m.end(), spans, e, opener, quoted, json_strings=json_strings)
+                             if nearest else (e, None))
+            if close == len(spans):     # a JSON string that never closes holds the rest of the reply
+                break
+            if nearer is not None:
                 at = nearer             # the stray opener's text is prose: Markdown is read on through it
                 continue
-            found.append((m, *spans[e]))
-            at = spans[e][1]
+            found.append((m, *spans[close]))
+            at = spans[close][1]
             if quoted is not None:
                 quoted.jump(at)
     return found
 
 
 def _blocks(text: str, opener: re.Pattern[str], closer: re.Pattern[str],
-            key=lambda m: "", quoted: Quoted | None = None, *, nearest: bool = False) -> list[tuple[int, int, str]]:
+            key=lambda m: "", quoted: Quoted | None = None, *, nearest: bool = False,
+            json_strings: bool = False) -> list[tuple[int, int, str]]:
     """(start, end, body) of each block ``_pairs`` finds."""
 
     return [(m.start(), end, text[m.end():start])
-            for m, start, end in _pairs(text, opener, closer, key, quoted, nearest=nearest)]
+            for m, start, end in _pairs(text, opener, closer, key, quoted, nearest=nearest, json_strings=json_strings)]
 
 
 def _tagged(text: str, opener: re.Pattern[str], closer: re.Pattern[str]) -> tuple[list[tuple[re.Match[str], str]], str]:
@@ -509,9 +549,10 @@ def tool_parameters(body: str) -> tuple[list[tuple[str, str]], str]:
 
 def tool_call_blocks(text: str) -> list[tuple[int, int, str]]:
     """(start, end, body) of each ``<tool_call>`` ... ``</tool_call>`` block in ``text`` (any case) outside Markdown
-    code, in order. A closer belongs to the nearest opener before it (upstream #6031)."""
+    code, in order. A closer belongs to the nearest opener before it (upstream #6031), and one inside a JSON-led
+    payload's string is data (upstream #4378)."""
 
-    return _blocks(text, _CALL_OPEN_RE, _CALL_CLOSE_RE, quoted=Quoted(text), nearest=True)
+    return _blocks(text, _CALL_OPEN_RE, _CALL_CLOSE_RE, quoted=Quoted(text), nearest=True, json_strings=True)
 
 
 def _envelopes(text: str) -> list[tuple[int, int, str]]:
