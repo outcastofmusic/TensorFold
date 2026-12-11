@@ -1,7 +1,8 @@
 """Qwen4-35B-A3B on the fork against transformers' Qwen4 decoder, teacher-forced (playbook 4.5-4.7; PLAN W0/W1).
 
     python tools/qwen4_golden.py reference MODEL REF.npz [--long] [--fp32] [--layers 0,3,39]   # CPU
-    python tools/qwen4_golden.py engine MODEL REF.npz OUT.npz [--layers 0,3,39]  # GPU, in the serving image (W1)
+    python tools/qwen4_golden.py ids MODEL IDS.npz [--long]           # anywhere: the prompts' ids alone
+    python tools/qwen4_golden.py engine MODEL REF.npz OUT.npz [--layers 0,3,39] [--kv int8]  # GPU (W1)
     python tools/qwen4_golden.py compare REF.npz OUT.npz              # anywhere: numpy only
 
 ``reference`` renders three prompts (chat, a tool call, code; ``--long`` adds a document of about 3,000 tokens that
@@ -20,6 +21,10 @@ with each side's log-probabilities exact through its logsumexp.
 either): the yardstick for how far a bf16 forward, transformers' or the engine's, drifts on its own. ``--layers``
 also keeps the streams after each listed layer (``{name}.L{i}``), on both sides, so ``compare`` shows where two
 forwards part.
+
+``ids`` saves the rendered prompts' ids alone, for engine-against-engine comparisons where no reference is needed
+(a run against itself, int8 KV against bf16, another checkpoint such as Flash Next's). ``engine --kv`` picks the KV
+cache dtype (bf16 by default; the server's default is int8).
 """
 
 from __future__ import annotations
@@ -184,8 +189,9 @@ def _layer(cfg, ck: Checkpoint, prefix: str, i: int, dtype=None):
     return layer
 
 
-def reference(model: str, out: str, long: bool, fp32: bool = False, layers: list[int] | None = None) -> None:
-    import torch
+def token_ids(model: str, long: bool) -> dict[str, list[int]]:
+    """The prompts rendered through the checkpoint's template and tokenizer (thinking off)."""
+
     from tokenizers import Tokenizer
 
     from tensorfold.cuda.server import ChatTemplate
@@ -193,8 +199,14 @@ def reference(model: str, out: str, long: bool, fp32: bool = False, layers: list
 
     view = text_dir(Path(model))
     tok, template = Tokenizer.from_file(str(view / "tokenizer.json")), ChatTemplate(view)
-    seqs = {name: tok.encode(template.render(m, tools=t, enable_thinking=False), add_special_tokens=False).ids
+    return {name: tok.encode(template.render(m, tools=t, enable_thinking=False), add_special_tokens=False).ids
             for name, (m, t) in prompts(long).items()}
+
+
+def reference(model: str, out: str, long: bool, fp32: bool = False, layers: list[int] | None = None) -> None:
+    import torch
+
+    seqs = token_ids(model, long)
     np.savez(out, names=np.array(list(seqs)),
              **run_reference(Path(model), seqs, torch.float32 if fp32 else torch.bfloat16, layers or []))
     print(f"saved {out}")
@@ -253,7 +265,7 @@ def run_reference(root: Path, seqs: dict[str, list[int]], dtype=None, layers: li
     return saved
 
 
-def engine(model: str, ref: str, out: str, layers: list[int] | None = None) -> None:
+def engine(model: str, ref: str, out: str, layers: list[int] | None = None, kv: str = "bf16") -> None:
     from dataclasses import replace
 
     import torch
@@ -265,7 +277,7 @@ def engine(model: str, ref: str, out: str, layers: list[int] | None = None) -> N
     z = np.load(ref)
     w = load(model, mtp=False, draft_vocab=None)
     longest = max(len(z[f"{n}.ids"]) for n in z["names"])
-    e = Engine(w, capacity=longest + 64, max_rows=16, prefill_rows=16, graphs=False)
+    e = Engine(w, capacity=longest + 64, max_rows=16, prefill_rows=16, graphs=False, kv_dtype=kv)
     saved = {}
     with torch.no_grad():
         for name in z["names"]:
@@ -340,19 +352,28 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--long", action="store_true")
     r.add_argument("--fp32", action="store_true")
     r.add_argument("--layers", type=lambda t: [int(x) for x in t.split(",")], default=[])
+    i = sub.add_parser("ids")
+    i.add_argument("model")
+    i.add_argument("out")
+    i.add_argument("--long", action="store_true")
     g = sub.add_parser("engine")
     g.add_argument("model")
     g.add_argument("ref")
     g.add_argument("out")
     g.add_argument("--layers", type=lambda t: [int(x) for x in t.split(",")], default=[])
+    g.add_argument("--kv", choices=["bf16", "int8", "int4"], default="bf16")
     c = sub.add_parser("compare")
     c.add_argument("ref")
     c.add_argument("got")
     a = p.parse_args(argv)
     if a.cmd == "reference":
         reference(a.model, a.out, a.long, a.fp32, a.layers)
+    elif a.cmd == "ids":
+        seqs = token_ids(a.model, a.long)
+        np.savez(a.out, names=np.array(list(seqs)), **{f"{n}.ids": np.array(v, dtype=np.int64) for n, v in seqs.items()})
+        print(f"saved {a.out}: " + ", ".join(f"{n} {len(v)}" for n, v in seqs.items()))
     elif a.cmd == "engine":
-        engine(a.model, a.ref, a.out, a.layers)
+        engine(a.model, a.ref, a.out, a.layers, a.kv)
     else:
         compare(a.ref, a.got)
 
