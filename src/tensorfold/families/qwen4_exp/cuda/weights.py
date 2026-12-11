@@ -95,8 +95,9 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
                   stack_q4(parts, "frag"), make_q4(*up, "frag"))
 
     def b16(name: str):
-        """One linear as the NVFP4 checkpoint stores it (BF16, torch layout [out, in]), on the qmm matmul face."""
-        return b16_from_rows(raw(name + ".weight"))
+        """One linear as the NVFP4 checkpoint stores it (BF16, torch layout [out, in]), on the qmm matmul face. Block
+        FP8 (recipe C2's hyper-connections) is read as its bf16 values: the KL screen's numbers, not its speed."""
+        return b16_from_rows(weight_bf16(name))
 
     def dense(name: str, rows=None, cols: slice | None = None):
         """A linear's weight and its scales: e8m0 (MXFP8), ("block", fp32 per row and 64 inputs) or None (bf16)."""
@@ -266,9 +267,11 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
         lo, hi = rank * w_ // world, (rank + 1) * w_ // world
         dlo, dhi = rank * w_ // world // gs, (rank + 1) * w_ // world // gs
         se = f"{name}.shared_expert."
-        if raw(se + "gate_proj.weight").dtype == torch.float8_e4m3fn:     # MXFP8: its own lane-matmul faces
-            shared = nvfp4_moe.Expert4(face((se + "gate_proj", slice(lo, hi)), (se + "up_proj", slice(lo, hi))),
-                                       face((se + "down_proj", None, slice(dlo * gs, dhi * gs))))
+        if raw(se + "gate_proj.weight").dtype == torch.float8_e4m3fn:     # MXFP8 or block FP8: lane-matmul faces
+            one = world == 1                                              # block FP8 is read whole (--tp 1)
+            shared = nvfp4_moe.Expert4(face((se + "gate_proj", None if one else slice(lo, hi)),
+                                            (se + "up_proj", None if one else slice(lo, hi))),
+                                       face((se + "down_proj", None, None if one else slice(dlo * gs, dhi * gs))))
         else:
             shared = (raw(se + "gate_proj.weight").to(torch.bfloat16)[lo:hi].contiguous(),
                       raw(se + "up_proj.weight").to(torch.bfloat16)[lo:hi].contiguous(),
