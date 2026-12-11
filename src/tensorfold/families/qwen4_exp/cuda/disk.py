@@ -51,36 +51,6 @@ def _extras(snap: dict, tail: torch.Tensor | None) -> dict[str, torch.Tensor | N
             "ple_history": None if history is None else torch.from_numpy(np.ascontiguousarray(history))}
 
 
-def _code() -> list[Path]:
-    """The source a state's bits depend on: this family's and the shared CUDA package's Python and kernels."""
-
-    here = Path(__file__).resolve().parent
-    return sorted(f for d in (here.parent, here.parents[2] / "cuda") for f in d.rglob("*")
-                  if f.suffix in (".py", ".cu", ".cuh", ".cpp", ".h") and f.is_file())
-
-
-def _checkpoint(folder: Path) -> list:
-    """The checkpoint's identity: its folder, the bytes of its configs and index, each shard's name, size and time."""
-
-    index = sorted(folder.glob("*.safetensors.index.json"))
-    shards = [(f.name, s.st_size, s.st_mtime_ns) for f in sorted(folder.glob("*.safetensors")) for s in [f.stat()]]
-    return [str(folder.resolve()),
-            disk_states.digest([folder / "config.json", folder / "quantization_config.json", *index]), shards]
-
-
-def _toolchain() -> dict[str, Any]:
-    """The libraries and GPU the kernels' bits come from."""
-
-    try:
-        import triton
-
-        triton_version = triton.__version__
-    except ImportError:
-        triton_version = None
-    return {"torch": torch.__version__, "cuda": torch.version.cuda, "triton": triton_version,
-            "gpu": list(torch.cuda.get_device_capability()) if torch.cuda.is_available() else None}
-
-
 def open_states(model_dir: Path, st, *, engine: str, prefill_rows: int) -> disk_states.DiskStates | None:
     """The folder ``TENSORFOLD_QWEN_STATES`` names, under a fingerprint of everything a state's bits depend on: the
     checkpoint and its shards, the source, torch, CUDA, Triton and the GPU, the row shapes and dtypes, the engine and
@@ -92,8 +62,9 @@ def open_states(model_dir: Path, st, *, engine: str, prefill_rows: int) -> disk_
     from tensorfold.cuda import prompt_precision
 
     flags = {k: os.environ.get(k) for k in KERNEL_FLAGS}
-    parts = {"tensorfold": tensorfold.__version__, "code": disk_states.digest(_code()),
-             "checkpoint": _checkpoint(Path(model_dir)), "toolchain": _toolchain(),
+    parts = {"tensorfold": tensorfold.__version__,
+             "code": disk_states.digest(disk_states.source_files(Path(__file__).resolve().parents[1])),
+             "checkpoint": disk_states.checkpoint(Path(model_dir)), "toolchain": disk_states.toolchain(),
              "views": [(list(v.shape[1:]), str(v.dtype)) for v in rows(st, 4, 4)],
              "states": [list(st.rec.shape[2:]), str(st.rec.dtype), list(st.conv.shape), str(st.conv.dtype),
                         list(st.ple_tail.shape), st.ple_history is not None],

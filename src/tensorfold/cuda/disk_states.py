@@ -136,6 +136,37 @@ def digest(paths: Sequence[Path]) -> str:
     return h.hexdigest()
 
 
+def source_files(family: Path) -> list[Path]:
+    """The source a family's states' bits depend on: the ``family`` folder's and the shared CUDA package's Python and
+    kernels, every subfolder included (the EXL3 kernels too)."""
+
+    shared = Path(__file__).resolve().parent
+    return sorted(f for d in (family, shared) for f in d.rglob("*")
+                  if f.suffix in (".py", ".cu", ".cuh", ".cpp", ".h") and f.is_file())
+
+
+def checkpoint(folder: Path) -> list:
+    """The checkpoint's identity: its folder, the bytes of its configs and index, each shard's name, size and time."""
+
+    index = sorted(folder.glob("*.safetensors.index.json"))
+    shards = [(f.name, s.st_size, s.st_mtime_ns) for f in sorted(folder.glob("*.safetensors")) for s in [f.stat()]]
+    return [str(folder.resolve()), digest([folder / "config.json", folder / "quantization_config.json", *index]),
+            shards]
+
+
+def toolchain() -> dict[str, Any]:
+    """The libraries and GPU the kernels' bits come from."""
+
+    try:
+        import triton
+
+        triton_version = triton.__version__
+    except ImportError:
+        triton_version = None
+    return {"torch": torch.__version__, "cuda": torch.version.cuda, "triton": triton_version,
+            "gpu": list(torch.cuda.get_device_capability()) if torch.cuda.is_available() else None}
+
+
 def configured(family: str) -> bool:
     return bool(os.environ.get(f"TENSORFOLD_{family}_STATES", "").strip())
 

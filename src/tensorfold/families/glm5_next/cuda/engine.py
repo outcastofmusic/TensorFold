@@ -383,14 +383,13 @@ class GlmEngine:
 
         from .decode import _row_views
 
-        digest = disk_states.digest
-        here = Path(__file__).resolve().parent
-        code = sorted([*here.glob("*.py"), *here.glob("*.cu"), *here.glob("*.cpp"), *here.glob("*.h")])
+        # what a state's bits depend on, as Flash Next's (upstream #5306): the shards, the family's and the shared
+        # CUDA package's source (the EXL3 kernels too) and the toolchain
         folders = [self.model_dir] + ([Path(drafter)] if drafter else [])
         st = self.e.st
-        parts = {"tensorfold": tensorfold.__version__, "code": digest(code),
-                 "checkpoints": [(str(f.resolve()), digest([f / "config.json", f / "quantization_config.json"]))
-                                 for f in folders],
+        parts = {"tensorfold": tensorfold.__version__,
+                 "code": disk_states.digest(disk_states.source_files(Path(__file__).resolve().parents[1])),
+                 "checkpoints": [disk_states.checkpoint(f) for f in folders], "toolchain": disk_states.toolchain(),
                  "views": [(list(v.shape[1:]), str(v.dtype)) for v in _row_views(st, 4, 4)],
                  "states": [list(st.rec.shape[1:]), str(st.rec.dtype), list(st.conv.shape), str(st.conv.dtype)]}
         return disk_states.from_env("GLM", parts)
