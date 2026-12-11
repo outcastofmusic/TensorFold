@@ -80,6 +80,6 @@ def test_one_call_requests_keep_hiding_a_cut_call(tmp_path):
 
 
 def test_a_call_the_end_token_closes_is_still_a_whole_call(tmp_path):
-    whole = XML + "\n</parameter>\n</function>\n</tool_call>"
-    finish, _, calls = reply(tmp_path, whole, stream=False, max_tokens=len(whole) + 5)
+    whole = XML + "\n</parameter>\n</function>\n</tool_call>\x00"           # its end token ends it
+    finish, _, calls = reply(tmp_path, whole, stream=False)
     assert finish == "tool_calls" and calls[0]["arguments"] == '{"path":"notes.txt","content":"The history of"}'

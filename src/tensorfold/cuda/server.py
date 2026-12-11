@@ -796,8 +796,12 @@ class App:
                 content[len(streamed_text.lstrip()):] if content.startswith(streamed_text.lstrip()) else "")
         if tail:
             final["content"] = tail
-        finish = ("length" if cut is not None else "tool_calls" if calls
-                  else "stop" if stopped["stop"] or (out and out[-1] in ends) else "length")
+        ended = "stop" if stopped["stop"] or (out and out[-1] in ends) else "length"
+        # calls finish "tool_calls" only in a reply that ended on its own: one max_tokens ended may have gone on, so it
+        # keeps "length", and the tensorfold block names the calls whose envelopes closed (upstream #4830)
+        finish = "tool_calls" if calls and ended == "stop" else ended
+        if calls and finish == "length":
+            stats = {**(stats or {}), "complete_tool_calls": list(range(len(calls) - (cut is not None)))}
         warning = unanswered(finish, chat and thinking, content, calls)
         unparsed = unparsed_calls(content)
         if unparsed:          # a call the parser left as text (an undeclared name, or no tools): the client can tell
