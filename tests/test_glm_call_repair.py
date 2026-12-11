@@ -77,7 +77,6 @@ def test_a_call_the_end_token_left_open_closes_when_it_parses_whole(reply, close
     "Trying.<tool_call>\n<function=lookup>\n<parameter=n>\n5\n",               # before its </parameter>
     'Trying.<tool_call>{"name":"launch rocket!","arguments":{}}',              # no function name
     "Trying.<tool_call>",                                                      # nothing written
-    'Trying <tool_call> tags.<tool_call>{"name":"lookup"}',                    # an earlier opener takes the closer
 ])
 def test_a_call_that_would_not_parse_whole_stays_text(reply):
     assert close_call(reply, LOOKUP) == ""

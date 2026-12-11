@@ -34,6 +34,19 @@ def _regex_blocks(text):
     return [(m.start(), m.end(), m.group(1)) for m in _TOOL_CALL_BLOCK_RE.finditer(text)]
 
 
+_FAMILIES = [(_TOOL_CALL_BLOCK_RE, re.compile(r"<tool_call>", re.IGNORECASE)),
+             (_NAMESPACED_TOOL_CALL_BLOCK_RE, re.compile(r"<[A-Za-z_][\w.-]*:tool_call>", re.IGNORECASE)),
+             (_GEMMA_TOOL_CALL_BLOCK_RE, re.compile(r"<\|tool_call>"))]
+
+
+def _no_nearer_opener(text):
+    """No regex block holds a second opener of its family. Elsewhere a closer belongs to the nearer opener and the
+    earlier one is text (upstream #6031), which the lazy regexes never did."""
+
+    return not any(opener.search(text, m.start() + 1, m.end()) for block, opener in _FAMILIES
+                   for m in block.finditer(text))
+
+
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {
     "type": "object", "properties": {"q": {"type": "integer"}}}}}]
 
@@ -74,17 +87,23 @@ def _random_reply(rng):
 
 def test_envelopes_equal_the_regexes_on_random_replies():
     rng = random.Random(913)
+    compared = 0
     for _ in range(20_000):
         text = _random_reply(rng)
+        if not _no_nearer_opener(text):
+            continue
+        compared += 1
         assert tools._envelopes(text) == _regex_envelopes(text), text
         assert [(s, e, b.strip()) for s, e, b in tools.tool_call_blocks(text)] == \
                [(s, e, b.strip()) for s, e, b in _regex_blocks(text)], text
+    assert compared > 10_000, compared
 
 
 @pytest.mark.parametrize("max_calls", [None, 1])
 def test_parsed_calls_and_visible_text_equal_the_regex_parse(monkeypatch, max_calls):
     rng = random.Random(9130 + (max_calls or 0))
-    replies = [_random_reply(rng) for _ in range(5_000)]
+    replies = [text for text in (_random_reply(rng) for _ in range(8_000)) if _no_nearer_opener(text)]
+    assert len(replies) > 5_000, len(replies)
     def both(text):
         return (_parsed(tools.parse_tool_calls_from_content, text, max_calls),
                 _parsed(reply_text.parse_tool_calls, text, max_calls))

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import uuid
 from typing import Any
 
-from tensorfold.server.code_spans import Quoted
+from tensorfold.server.code_spans import PENDING, Quoted
 from tensorfold.tool_parameters import decode_parameter, parameter_schemas
 
 def tool_spec_name(tool: dict[str, Any]) -> str:
@@ -397,11 +398,54 @@ def _namespace(m: re.Match[str]) -> str:
     return "".join("i" if ch == "\u0130" else ch.lower() for ch in m.group(1))
 
 
+# Data inside a call that runs to its closer: an opener in a GLM key or value or an XML parameter is the value's text
+_DATA_CLOSERS = {"value": re.compile(r"</arg_value>", re.IGNORECASE), "key": re.compile(r"</arg_key>", re.IGNORECASE),
+                 "parameter": re.compile(r"</parameter>", re.IGNORECASE)}
+_JSON_LED_RE = re.compile(r"\s*[{\[]")
+
+
+@functools.cache
+def _inside_call(opener: re.Pattern[str], json_led: bool) -> re.Pattern[str]:
+    """What ``opened_before`` stops at: a JSON string (in a JSON-led payload), a data span's opener, or ``opener``."""
+
+    strings = r'(?P<string>"[^"\\]*(?:\\.[^"\\]*)*"?)|' if json_led else ""
+    return re.compile(rf"{strings}(?P<value>(?i:<arg_value>))|(?P<key>(?i:<arg_key>))|"
+                      rf"(?P<parameter>(?i:<parameter=)[^>]*>)|(?P<opener>{opener.pattern})", opener.flags | re.DOTALL)
+
+
+def opened_before(text: str, at: int, end: int, opener: re.Pattern[str] = _CALL_OPEN_RE,
+                  quoted: Quoted | None = None) -> int | None:
+    """Where an ``opener`` of the same family starts between ``at`` (past an opener) and ``end`` (the closer that
+    would pair with it), or None. That nearer opener owns the closer, and the earlier one never closed: it is text
+    (upstream #6031). An opener inside a JSON-led payload's strings, a GLM key or value, a ``<parameter=`` value or
+    Markdown code is data, so a fix for stray openers never makes a quoted one live."""
+
+    scan = _inside_call(opener, _JSON_LED_RE.match(text, at, end) is not None)
+    while (m := scan.search(text, at, end)) is not None:
+        at = m.end()
+        if m.lastgroup == "string":
+            continue
+        code = quoted.check(m.start()) if quoted is not None else None
+        if code not in (None, PENDING):
+            at = max(at, code)
+            continue
+        if m.lastgroup in _DATA_CLOSERS:
+            close = _DATA_CLOSERS[m.lastgroup].search(text, m.end())
+            if close is None:
+                return None
+            at = close.end()
+            continue
+        return m.start()
+    return None
+
+
 def _pairs(text: str, opener: re.Pattern[str], closer: re.Pattern[str],
-           key=lambda m: "", quoted: Quoted | None = None) -> list[tuple[re.Match[str], int, int]]:
+           key=lambda m: "", quoted: Quoted | None = None, *,
+           nearest: bool = False) -> list[tuple[re.Match[str], int, int]]:
     """(opener match, closer start, closer end) of each block that runs from an ``opener`` match to the first
     ``closer`` match after it with the same ``key``, in order; an opener inside an earlier block is part of it, and
-    with ``quoted`` one in Markdown code is prose (upstream #3588).
+    with ``quoted`` one in Markdown code is prose (upstream #3588). With ``nearest``, a closer belongs to the nearest
+    opener before it (``opened_before``), and an earlier opener without a closer of its own is text (upstream #6031).
 
     This is what the lazy regex ``opener\\s*(.*?)\\s*closer`` found (upstream #913), but that regex searched the rest
     of the reply again from every opener without a closer: 2,000 of them in 1 MB took 10 s, holding the GIL. Here
@@ -422,6 +466,9 @@ def _pairs(text: str, opener: re.Pattern[str], closer: re.Pattern[str],
             e += 1
         passed[name] = e
         if e < len(spans):
+            if nearest and (nearer := opened_before(text, m.end(), spans[e][0], opener, quoted)) is not None:
+                at = nearer             # the stray opener's text is prose: Markdown is read on through it
+                continue
             found.append((m, *spans[e]))
             at = spans[e][1]
             if quoted is not None:
@@ -430,10 +477,11 @@ def _pairs(text: str, opener: re.Pattern[str], closer: re.Pattern[str],
 
 
 def _blocks(text: str, opener: re.Pattern[str], closer: re.Pattern[str],
-            key=lambda m: "", quoted: Quoted | None = None) -> list[tuple[int, int, str]]:
+            key=lambda m: "", quoted: Quoted | None = None, *, nearest: bool = False) -> list[tuple[int, int, str]]:
     """(start, end, body) of each block ``_pairs`` finds."""
 
-    return [(m.start(), end, text[m.end():start]) for m, start, end in _pairs(text, opener, closer, key, quoted)]
+    return [(m.start(), end, text[m.end():start])
+            for m, start, end in _pairs(text, opener, closer, key, quoted, nearest=nearest)]
 
 
 def _tagged(text: str, opener: re.Pattern[str], closer: re.Pattern[str]) -> tuple[list[tuple[re.Match[str], str]], str]:
@@ -461,9 +509,9 @@ def tool_parameters(body: str) -> tuple[list[tuple[str, str]], str]:
 
 def tool_call_blocks(text: str) -> list[tuple[int, int, str]]:
     """(start, end, body) of each ``<tool_call>`` ... ``</tool_call>`` block in ``text`` (any case) outside Markdown
-    code, in order."""
+    code, in order. A closer belongs to the nearest opener before it (upstream #6031)."""
 
-    return _blocks(text, _CALL_OPEN_RE, _CALL_CLOSE_RE, quoted=Quoted(text))
+    return _blocks(text, _CALL_OPEN_RE, _CALL_CLOSE_RE, quoted=Quoted(text), nearest=True)
 
 
 def _envelopes(text: str) -> list[tuple[int, int, str]]:
@@ -471,9 +519,9 @@ def _envelopes(text: str) -> list[tuple[int, int, str]]:
 
     found = sorted([(s, e, body.strip()) for s, e, body in tool_call_blocks(text)]
                    + [(s, e, body.strip()) for s, e, body in
-                      _blocks(text, _NAMESPACED_OPEN_RE, _NAMESPACED_CLOSE_RE, _namespace, Quoted(text))]
+                      _blocks(text, _NAMESPACED_OPEN_RE, _NAMESPACED_CLOSE_RE, _namespace, Quoted(text), nearest=True)]
                    + [(s, e, body.strip()) for s, e, body in
-                      _blocks(text, _GEMMA_OPEN_RE, _GEMMA_CLOSE_RE, quoted=Quoted(text))]
+                      _blocks(text, _GEMMA_OPEN_RE, _GEMMA_CLOSE_RE, quoted=Quoted(text), nearest=True)]
                    + [(s, e, text[s:e]) for s, e, _ in
                       _blocks(text, _DSML_OPEN_RE, _DSML_CLOSE_RE, quoted=Quoted(text))])
     kept: list[tuple[int, int, str]] = []

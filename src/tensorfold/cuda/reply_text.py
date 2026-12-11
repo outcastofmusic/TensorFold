@@ -11,7 +11,13 @@ from tensorfold.server import pythonic_calls
 from tensorfold.server.code_spans import Quoted, live_find
 from tensorfold.server.stopping import StopPolicy
 from tensorfold.server.text import hide_tool_calls  # noqa: F401  (the CUDA server's, with the Mac's four formats)
-from tensorfold.server.tools import parse_glm_tool_call_block, tool_call_blocks, tool_parameters, tool_spec_name
+from tensorfold.server.tools import (
+    opened_before,
+    parse_glm_tool_call_block,
+    tool_call_blocks,
+    tool_parameters,
+    tool_spec_name,
+)
 from tensorfold.tool_parameters import closed_json, decode_parameter, parameter_schemas, typed_parameter
 
 _CALL_OPEN, _CALL_CLOSE = "<tool_call>", "</tool_call>"
@@ -167,13 +173,18 @@ def _arguments_close(body: str) -> str:
 
 
 def open_call(text: str) -> int | None:
-    """Where the ``<tool_call>`` that ``text`` ends inside begins (the first with no closer after it, outside Markdown
-    code), or None."""
+    """Where the ``<tool_call>`` that ``text`` ends inside begins (the last with no closer of its own, outside Markdown
+    code), or None. A nearer opener owns a closer, or the end, so one that comes before it is text (upstream #6031)."""
 
-    low, at = text.lower(), 0
+    low, at, closer = text.lower(), 0, None
     quoted = Quoted(low)
     while (opener := live_find(low, _CALL_OPEN, quoted, at)) >= 0:        # one quoted in Markdown code is prose
-        closer = low.find(_CALL_CLOSE, opener + len(_CALL_OPEN))
+        if closer is None or 0 <= closer < opener:      # else the closer a stray opener did not own is this one's
+            closer = low.find(_CALL_CLOSE, opener + len(_CALL_OPEN))
+        nearer = opened_before(low, opener + len(_CALL_OPEN), len(low) if closer < 0 else closer, quoted=quoted)
+        if nearer is not None:                  # the stray opener's text is prose: Markdown is read on through it
+            at = nearer
+            continue
         if closer < 0:
             return opener
         at = closer + len(_CALL_CLOSE)
