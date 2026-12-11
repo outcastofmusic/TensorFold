@@ -6,12 +6,15 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-MODEL_TYPES = ("qwen4_exp", "qwen3_8_flash_next")   # the second: the name newer exports (Mia-AiLab's NVFP4) carry
+# the second: the name newer exports (Mia-AiLab's NVFP4) carry; the third: Qwen4-35B-A3B, Flash Next's architecture
+# at smaller widths (2048 hidden, 40 layers, 32 DeltaNet value heads, 256 experts top-8), every width read from config
+MODEL_TYPES = ("qwen4_exp", "qwen3_8_flash_next", "qwen4_moe")
 TITLE = "Qwen3.8 Flash Next"
 LANES = True
 # with their MTP head: MLX affine (4-bit the default; oQ4e, oQ5e, 6- and 8-bit read too), EXL3 and NVFP4
 MODELS = ("TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP", "turboderp/Qwen3.8-Flash-Next-exl3",
-          "local-inference-lab/Qwen3.8-Flash-Next-NVFP4", "RadixArk/Qwen3.8-Flash-Next-NVFP4")
+          "local-inference-lab/Qwen3.8-Flash-Next-NVFP4", "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+          "RadixArk/Qwen4-35B-A3B-NVFP4")
 NVFP4_MODELS = MODELS[2:]
 QUANT_METHODS = {"cuda": ("mlx", "exl3", "modelopt")}  # MLX affine 4-bit, EXL3 packs and NVFP4 (ModelOpt)
 EXL3_VARIANT = "any"                           # every EXL3 codebook and width (tensorfold.families.EXL3_VARIANT_ANY)
@@ -19,6 +22,41 @@ KERNEL_PACKAGE = "tensorfold.kernels.qwen.flash_next.v1"
 KERNEL_VERSION = "v1"
 # The CLI sets defaults before MLX starts so expert bindings do not end each command buffer.
 MLX_ENV = {"MLX_MAX_OPS_PER_BUFFER": "200", "MLX_MAX_MB_PER_BUFFER": "100000"}
+
+
+def text_dir(model_dir: Path) -> Path:
+    """The folder the server reads tokenizer.json, tokenizer_config.json and chat_template.jinja from (with config.json
+    and generation_config.json beside them): the checkpoint's own, or, where only ``tokenizer-compat/`` has them
+    (Qwen4-35B-A3B, whose main tokenizer is tiktoken with remote code), a folder of links to those files and the
+    checkpoint's configs. The view sits under the user's cache, since the checkpoint mounts read-only."""
+
+    import hashlib
+    import os
+
+    model_dir = Path(model_dir)
+    compat = model_dir / "tokenizer-compat"
+    if (model_dir / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+        return model_dir
+    key = hashlib.sha256(str(model_dir.resolve()).encode()).hexdigest()[:16]
+    view = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tensorfold" / "qwen4-text" / key
+    view.mkdir(parents=True, exist_ok=True)
+    links = {name: compat / name for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")}
+    links.update({name: model_dir / name for name in ("config.json", "generation_config.json")})
+    for name, source in links.items():
+        target = view / name
+        if target.is_symlink() or target.exists():
+            target.unlink()
+        if source.is_file():
+            target.symlink_to(source.resolve())
+    return view
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CUDA_APP":             # imported on first use, so discovery never loads the CUDA server
+        from .cuda.app import FlashNextApp
+
+        return FlashNextApp
+    raise AttributeError(name)
 
 
 def has_mtp(model_dir: Path) -> bool:

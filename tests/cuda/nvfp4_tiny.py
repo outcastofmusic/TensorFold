@@ -54,8 +54,10 @@ def write(dir: Path, *, layers: int = 2, experts: int = 2, vocab: int = 256, hid
           moe_width: int = 128, shared_width: int = 64, streams: int = 4, low: int = 64,
           ple: bool = True, mtp: bool = True, seed: int = 0, prefix: str = "", ple_bf16: bool = False,
           mxfp8: bool = False, ple_nvfp4: bool = False, centred: bool = False, fp8block: bool = False,
-          mtp_experts: str = "bf16", mtp_scale: str = "tensor") -> Path:
-    """Write ModelOpt weights with bf16 or FP8 MTP experts and tensor, row or block FP8 scales."""
+          mtp_experts: str = "bf16", mtp_scale: str = "tensor", ple_fp8: bool = False,
+          model_type: str = "qwen4_exp") -> Path:
+    """Write ModelOpt weights with bf16 or FP8 MTP experts and tensor, row or block FP8 scales. ``ple_fp8``: e4m3
+    n-gram rows with one F32 table scale (RadixArk's Qwen4-35B-A3B); ``model_type``: config.json's."""
     if mtp_experts not in ("bf16", "fp8", "fp8_dequant") or mtp_scale not in ("tensor", "row", "block"):
         raise ValueError("unsupported MTP expert format or scale layout")
     dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +107,7 @@ def write(dir: Path, *, layers: int = 2, experts: int = 2, vocab: int = 256, hid
 
     cfg = _config(layers, experts, vocab, hidden, heads, kv_heads, hd, nk, nv, dk, dv, moe_width,
                   shared_width, streams, low, ple)
+    cfg["model_type"] = model_type
     (dir / "config.json").write_text(json.dumps(cfg, indent=1))
 
     add("model.embed_tokens.weight", rand(vocab, hidden))
@@ -157,6 +160,10 @@ def write(dir: Path, *, layers: int = 2, experts: int = 2, vocab: int = 256, hid
             dims = int(ng.dims)
             if ple_bf16:                                   # the published revision: plain bf16 rows, no scales
                 add(f"{b}.ple.ple_embedding.ngram_embedding.shard_0.weight", rand(heads_rows, dims))
+            elif ple_fp8:                                  # e4m3 rows, one F32 [1] scale for the whole table
+                add(f"{b}.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                    rand(heads_rows, dims, scale=50.0).to(torch.float8_e4m3fn))
+                add(f"{b}.ple.ple_embedding.ngram_embedding.weight_scale", torch.tensor([0.0025]))
             elif ple_nvfp4:                                # codes, e4m3 a 16 values, one table scale
                 words, s8, s2 = _quant_rows(rand(heads_rows, dims), rng)
                 add(f"{b}.ple.ple_embedding.ngram_embedding.shard_0.weight", words)

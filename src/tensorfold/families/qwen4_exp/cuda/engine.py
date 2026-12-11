@@ -231,7 +231,10 @@ class FlashNextEngine:
             self.w = w
             from tensorfold.cuda.markers import resume_points
 
-            self.points = resume_points(model_dir)          # a prompt's message starts to keep states at, or None
+            from .. import text_dir
+
+            # a prompt's message starts to keep states at, or None (Qwen4: its tokenizer-compat files)
+            self.points = resume_points(text_dir(model_dir))
             from tensorfold.cuda.markers import grid_env, with_grid
 
             grid = grid_env()                               # TENSORFOLD_GRID_ANCHORS: states at every grid line too
