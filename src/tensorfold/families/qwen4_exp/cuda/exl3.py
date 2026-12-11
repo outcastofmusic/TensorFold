@@ -195,7 +195,7 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
 
     def ple_layer(name: str, ple_index: int) -> PLEW:
         ngram = cfg.ngram(ple_index)
-        table = NgramTable(pk, name + ".ple_embedding.ngram_embedding.", cfg.ngram_shards, device)
+        table = NgramTable(pk, name + ".ple_embedding.ngram_embedding.", cfg.ngram_shards, device, ngram.dims)
         ngram.check(table.multipliers, table.head_offsets, table.head_sizes)
         if table.rows != ngram.rows or table.dh != ngram.dims:
             raise ValueError(f"n-gram tables of {table.rows} rows of {table.dh} values; the config gives "

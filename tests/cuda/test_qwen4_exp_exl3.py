@@ -56,16 +56,16 @@ def test_f16_matches_fp64_and_is_row_invariant(n, k):
 
 
 # -- the n-gram rows ----------------------------------------------------------------------------------------------
-def _codec_reference(packed: np.ndarray, bits: int, bias: np.ndarray, heads: int) -> np.ndarray:
+def _codec_reference(packed: np.ndarray, bits: int, bias: np.ndarray, heads: int, dh: int = 160) -> np.ndarray:
     """ExLlamaV3's ngram_codec.dequant_rows (unpack the ring, mul1 codebook, * scale + head bias), rounded to fp16."""
 
     n = packed.shape[0]
     scales = packed[:, 0].copy().view(np.float16).astype(np.float32)
     words = packed[:, 1:].view(np.uint16).astype(np.int64)
-    stream = ((words[..., None] >> np.arange(16)) & 1).reshape(n, 160 * bits)
-    i = np.arange(160)[:, None]
+    stream = ((words[..., None] >> np.arange(16)) & 1).reshape(n, dh * bits)
+    i = np.arange(dh)[:, None]
     m = np.arange(16)[None, :]
-    src = ((i - m // bits) % 160) * bits + m % bits
+    src = ((i - m // bits) % dh) * bits + m % bits
     states = (stream[:, src] << m).sum(axis=-1)
     prod = (states * 0x83DCD12D) & 0xFFFFFFFF
     hs = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255)
@@ -74,17 +74,18 @@ def _codec_reference(packed: np.ndarray, bits: int, bias: np.ndarray, heads: int
     return (cb.astype(np.float32) * scales[:, None] + bias[head].astype(np.float32)).astype(np.float16)
 
 
+@pytest.mark.parametrize("dh", [160, 128], ids=["flash_next", "qwen4"])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
-def test_ple_rows_match_the_row_codec(bits):
+def test_ple_rows_match_the_row_codec(bits, dh):
     rng = np.random.default_rng(bits)
     heads, rows = 16, 9
-    words = 1 + 160 * bits // 16
+    words = 1 + dh * bits // 16
     packed = rng.integers(-(2**15), 2**15, size=(rows * heads, words), dtype=np.int64).astype(np.int16)
     packed[:, 0] = (rng.random(rows * heads).astype(np.float16) * np.float16(0.05) + np.float16(0.001)).view(np.int16)
-    bias = (rng.standard_normal((heads, 160)) * 0.01).astype(np.float16)
-    out = torch.empty((rows, heads * 160), dtype=torch.float16, device=DEV)
-    exl3_mm.ple_rows(rows, torch.from_numpy(packed).to(DEV), torch.from_numpy(bias).to(DEV), heads, 160, bits, out)
-    ref = _codec_reference(packed, bits, bias, heads).reshape(rows, heads * 160)
+    bias = (rng.standard_normal((heads, dh)) * 0.01).astype(np.float16)
+    out = torch.empty((rows, heads * dh), dtype=torch.float16, device=DEV)
+    exl3_mm.ple_rows(rows, torch.from_numpy(packed).to(DEV), torch.from_numpy(bias).to(DEV), heads, dh, bits, out)
+    ref = _codec_reference(packed, bits, bias, heads, dh).reshape(rows, heads * dh)
     got = out.cpu().numpy()
     assert np.array_equal(got.view(np.int16), ref.view(np.int16)), np.abs(got.astype(np.float32) - ref).max()
 

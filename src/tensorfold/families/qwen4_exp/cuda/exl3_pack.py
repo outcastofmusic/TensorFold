@@ -149,7 +149,8 @@ class Pack:
 class NgramTable:
     """The n-gram table in ExLlamaV3's row codec (one tensor or shards), memory-mapped; reads as ``HostTable``'s."""
 
-    def __init__(self, pk: Pack, base: str, shards: int, device) -> None:
+    def __init__(self, pk: Pack, base: str, shards: int, device, dims: int = 160) -> None:
+        """``dims``: a row's values (the config's ``ple_embed_dim`` over its n-gram heads: Flash Next 160, Qwen4 128)."""
         starts, offsets, fidx, files, words = [0], [], [], [], None
         maps: dict[str, int] = {}
         self.words: list[np.ndarray] = []
@@ -179,10 +180,10 @@ class NgramTable:
             starts.append(starts[-1] + shape[0])
             self.words.append(np.memmap(pk.dir / file, dtype=np.int16, mode="r", offset=begin, shape=tuple(shape)))
         self.words_per_row = int(words)
-        self.dh = 160
+        self.dh = dims
         self.bits = (self.words_per_row - 1) * 16 // self.dh
         if self.bits not in range(2, 9) or 1 + self.dh * self.bits // 16 != self.words_per_row:
-            raise ValueError(f"n-gram rows of {self.words_per_row} words are not one scale plus 160 values")
+            raise ValueError(f"n-gram rows of {self.words_per_row} words are not one scale plus {dims} values")
         self.maps = [np.memmap(pk.dir / f, dtype=np.uint8, mode="r") for f in files]
         self.fidx = np.array(fidx, dtype=np.int64)
         self.offsets = np.array(offsets, dtype=np.int64)
