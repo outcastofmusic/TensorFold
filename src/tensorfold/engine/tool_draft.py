@@ -244,6 +244,18 @@ class ToolCallProposer:
 
 
 
+_TAG = re.compile(r"<parameter=|</function>")
+
+
+def _more_tag(rest: str) -> bool:
+    """Whether ``rest``, inside a call after its last tag, may still become ``</function>`` or a ``<parameter=``
+    tag: blank, a prefix of either, or a parameter tag whose name is still arriving."""
+
+    tail = rest.lstrip()
+    return ("</function>".startswith(tail) or "<parameter=".startswith(tail)
+            or (tail.startswith("<parameter=") and not any(c in tail for c in ">\n")))
+
+
 class ToolCallStreamer:
     """Stream XML tool calls as JSON deltas matching the final parser, buffering typed values and possible closing tags while dropping only framing newlines."""
 
@@ -355,7 +367,21 @@ class ToolCallStreamer:
                     self.pos += m.end()
                     self.state = "closing"
                     continue
-                break
+                if _more_tag(rest):
+                    break
+                # text between tags: the final parse skips it and keeps the parameters after it, so the stream skips
+                # it too. A new <tool_call> before any tag ends this envelope, and that call still streams (#6106)
+                skip = len(rest) - len(rest.lstrip()) + 1      # past a tag here that did not parse, or it loops
+                tag = _TAG.search(rest, skip)
+                call = rest.find(_OPEN)
+                if tag is not None and (call < 0 or tag.start() < call):
+                    self.pos += tag.start()
+                    continue
+                if call < 0 and not finished:
+                    break                                   # a tag may still come
+                out.append(self._args("}" if self.args_open else "{}"))
+                self.prose = self.pos
+                self.state = "outside"
             elif self.state == "value":
                 end = rest.find(self._TAIL)
                 chunk = rest[:end] if end >= 0 else rest[:max(0, len(rest) - len(self._TAIL))]
@@ -385,9 +411,11 @@ class ToolCallStreamer:
                 self.state = "function"
             elif self.state == "closing":
                 m = re.match(r"\s*</tool_call>", rest)
-                if m is None:
-                    break
-                self.pos += m.end()
+                if m is not None:
+                    self.pos += m.end()
+                elif "</tool_call>".startswith(rest.lstrip()):
+                    break                                   # the closer may still be arriving
+                # else other text ends the envelope, and the next call still streams (upstream #6106)
                 self.prose = self.pos
                 self.state = "outside"
         return out

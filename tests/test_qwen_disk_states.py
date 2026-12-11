@@ -175,7 +175,11 @@ def test_the_fingerprint_holds_the_shards_the_toolchain_and_the_shared_code(tmp_
     monkeypatch.setattr(torch, "__version__", "0.0.0")
     fourth = key()
     assert len({first, second, third, fourth}) == 4
-    code = disk._code()
+    from pathlib import Path
+
+    from tensorfold.cuda import disk_states
+
+    code = disk_states.source_files(Path(disk.__file__).resolve().parents[1])
     assert any(f.name == "scheduler.py" and f.parent.name == "cuda" for f in code)        # the shared package
     assert any(f.name == "decode.py" and f.parent.name == "qwen4_exp" for f in code)      # the whole family
     assert any(f.suffix == ".cu" for f in code)

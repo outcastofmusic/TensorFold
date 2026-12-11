@@ -11,7 +11,13 @@ from tensorfold.server import pythonic_calls
 from tensorfold.server.code_spans import Quoted, live_find
 from tensorfold.server.stopping import StopPolicy
 from tensorfold.server.text import hide_tool_calls  # noqa: F401  (the CUDA server's, with the Mac's four formats)
-from tensorfold.server.tools import parse_glm_tool_call_block, tool_call_blocks, tool_parameters, tool_spec_name
+from tensorfold.server.tools import (
+    call_close,
+    parse_glm_tool_call_block,
+    tool_call_blocks,
+    tool_parameters,
+    tool_spec_name,
+)
 from tensorfold.tool_parameters import closed_json, decode_parameter, parameter_schemas, typed_parameter
 
 _CALL_OPEN, _CALL_CLOSE = "<tool_call>", "</tool_call>"
@@ -131,22 +137,28 @@ def _parse_tagged(text: str, tools: list[dict[str, Any]],
                 glm = parse_glm_tool_call_block(block, tools, complete=max_calls is not None)
                 if glm is not None:
                     name, args = glm
-        if not name or str(name).lower() not in known:
+        if not name or str(name).lower() not in known or not _finite(args):
             if max_calls is None:
                 residue.append(text[start:end])
             continue
-        if max_calls is not None:
-            try:
-                if not isinstance(args, dict):
-                    continue
-                json.dumps(args, allow_nan=False)
-            except (ValueError, TypeError):
-                continue
+        if max_calls is not None and not isinstance(args, dict):
+            continue
         calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
                       "function": {"name": known[str(name).lower()],
                                    "arguments": json.dumps(args, ensure_ascii=False, separators=(",", ":"))}})
     residue.append(text[cursor:])
     return "".join(residue).strip(), calls or None
+
+
+def _finite(args: Any) -> bool:
+    """Whether ``args`` writes as JSON a client parses: NaN or Infinity read from a JSON payload does not (upstream
+    #4378), and such a call stays text."""
+
+    try:
+        json.dumps(args, allow_nan=False)
+    except (ValueError, TypeError):
+        return False
+    return True
 
 
 # -- chat template -------------------------------------------------------------------------
@@ -167,16 +179,23 @@ def _arguments_close(body: str) -> str:
 
 
 def open_call(text: str) -> int | None:
-    """Where the ``<tool_call>`` that ``text`` ends inside begins (the first with no closer after it, outside Markdown
-    code), or None."""
+    """Where the ``<tool_call>`` that ``text`` ends inside begins (the last with no closer of its own, outside Markdown
+    code), or None. A nearer opener owns a closer, or the end, so one that comes before it is text (upstream #6031)."""
 
-    low, at = text.lower(), 0
+    low, at, e = text.lower(), 0, 0
+    closers = [m.span() for m in re.finditer(re.escape(_CALL_CLOSE), low)]
     quoted = Quoted(low)
     while (opener := live_find(low, _CALL_OPEN, quoted, at)) >= 0:        # one quoted in Markdown code is prose
-        closer = low.find(_CALL_CLOSE, opener + len(_CALL_OPEN))
-        if closer < 0:
+        body = opener + len(_CALL_OPEN)
+        while e < len(closers) and closers[e][0] < body:
+            e += 1
+        close, nearer = call_close(low, body, closers, e, quoted=quoted)    # a closer in a JSON string is data
+        if nearer is not None:                  # the stray opener's text is prose: Markdown is read on through it
+            at = nearer
+            continue
+        if close == len(closers):
             return opener
-        at = closer + len(_CALL_CLOSE)
+        at = closers[close][1]
         quoted.jump(at)
     return None
 

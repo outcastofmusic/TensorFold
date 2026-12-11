@@ -274,3 +274,42 @@ def test_a_state_read_back_lends_its_blocks(disk, tmp_path, monkeypatch):
     seen = counting(monkeypatch, disk)
     assert again.persist(lambda: False) == 1
     assert len(seen) == sum(map(len, pieces(again.disk, second.ids))) - sum(map(len, got.blocks)) + 2
+
+
+def test_the_fingerprint_holds_the_shards_the_toolchain_and_the_shared_code(disk, tmp_path, monkeypatch):
+    """As Flash Next's (upstream #5306): a state never resumes on changed shards, kernels or libraries."""
+
+    import os
+
+    import torch
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    (model / "model.safetensors.index.json").write_text('{"weight_map": {}}')
+    shard = model / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"\0" * 64)
+    monkeypatch.setenv("TENSORFOLD_GLM_STATES", str(tmp_path / "states"))
+    st = live_caches()
+    st.conv = torch.zeros(3, 5, dtype=torch.bfloat16)
+    e = glm(None, st)
+    e.comm, e.model_dir = None, model
+    key = lambda: e._disk_states(None).key
+    first = key()
+    assert key() == first
+    os.utime(shard, ns=(1, 1))                                       # the same name, another shard
+    second = key()
+    (model / "model.safetensors.index.json").write_text('{"weight_map": {"x": "y"}}')
+    third = key()
+    monkeypatch.setattr(torch, "__version__", "0.0.0")
+    fourth = key()
+    assert len({first, second, third, fourth}) == 4
+    hashed: list[list] = []
+    real = disk.digest
+    monkeypatch.setattr(disk, "digest", lambda paths: hashed.append(list(paths)) or real(paths))
+    key()
+    code = max(hashed, key=len)
+    assert any(f.name == "scheduler.py" and f.parent.name == "cuda" for f in code)        # the shared package
+    assert any(f.suffix == ".cu" and f.parent.name == "exl3" for f in code)               # its EXL3 kernels
+    assert any(f.suffix == ".cuh" for f in code)
+    assert any(f.parent.name == "glm5_next" and f.suffix == ".py" for f in code)          # the whole family

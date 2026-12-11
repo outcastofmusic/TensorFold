@@ -126,6 +126,11 @@ def parse_tool_calls(text: str, tools: list[dict[str, Any]], *,
         end = text.find(CALL_CLOSE, start + len(CALL_OPEN))
         if end < 0:
             break
+        nearer = text.find(CALL_OPEN, start + len(CALL_OPEN), end)
+        if nearer >= 0:                 # a nearer opener owns the closer: this one never closed (upstream #6141)
+            residue.append(text[at:nearer])
+            at = nearer
+            continue
         residue.append(text[at:start])
         at = end + len(CALL_CLOSE)
         quoted.jump(at)

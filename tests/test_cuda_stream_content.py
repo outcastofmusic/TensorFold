@@ -28,6 +28,6 @@ def test_an_unoffered_call_stays_in_both_replies(tmp_path):
 
 
 def test_an_offered_call_streams_once_and_its_envelope_never_shows(tmp_path):
-    finish, content, calls = reply(tmp_path, OFFERED, stream=True, max_tokens=len(OFFERED))
+    finish, content, calls = reply(tmp_path, OFFERED + "\x00", stream=True)      # its end token ends it
     assert finish == "tool_calls" and calls == [{"name": "write_file", "arguments": '{"path":"a.txt"}'}]
     assert "<tool_call>" not in content and content.startswith("Let me.") and content.endswith("Done.")
