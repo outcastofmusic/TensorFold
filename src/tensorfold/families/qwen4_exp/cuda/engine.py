@@ -212,8 +212,8 @@ class FlashNextEngine:
         workspace = vision_workspace() if vision else 0
         self.capacity_plan = admit(model_dir, max_len, context_explicit, torch,
                                    capacity_geometry(geometry, model_dir, vision, rank, workspace),
-                                   vision_weights(experts_ck.admission(indexed_weights(tp, mtp, mapped_tables=not ple_on_ssd)),
-                                                  vision, rank),
+                                   vision_weights(experts_ck.admission(indexed_weights(
+                                       tp, mtp, mapped_tables=not ple_on_ssd)), vision, rank),
                                    rank=rank, world=tp,
                                    gather=gather, extra_files=extra_files(model_dir) if exl3 else ())
         text = config(model_dir)

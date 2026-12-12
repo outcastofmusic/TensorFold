@@ -342,13 +342,16 @@ def stage_ple_rows(p, b: Buffers, ids: np.ndarray, at: int = 0, got=None) -> Non
     b.ple_b[rows].copy_(b.ple_hb[rows].view(torch.bfloat16), non_blocking=True)
 
 
-def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int) -> tuple:
-    """Routed experts + the shared expert. Returns the pending write-back: (2, slots y, weights) on one GPU, (3, gathered fp32 partials, None) across ranks."""
+def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int, prompt_only: bool = True) -> tuple:
+    """Routed experts + the shared expert. Returns the pending write-back: (2, slots y, weights) on one GPU, (3, gathered fp32 partials, None) across ranks.
+
+    ``prompt_only`` False: decode rows share the call (``compute_mixed``), so the W4A4 prompt experts stay off."""
 
     m = layer.moe
     if getattr(m.experts, "kernel", "qmm") == "nvfp4":      # an NVFP4 checkpoint: the FP4 experts
         buf = b.moe
-        nvfp4_moe.moe(b.mixed[:R], b.xs_mixed[:R], m.router, m.experts, buf, _MoECfg(w.cfg), prompt_pass=b.prefill)
+        nvfp4_moe.moe(b.mixed[:R], b.xs_mixed[:R], m.router, m.experts, buf, _MoECfg(w.cfg), prompt_pass=b.prefill,
+                      prompt_only=prompt_only)
     elif w.x3 is not None:                              # an EXL3 pack: each expert at its own width, one GPU
         return _exl3_moe(m, w, b, R)
     else:
@@ -563,7 +566,7 @@ def compute_mixed(w: Weights, dsegs: Sequence[Seg], db: Buffers, psegs: Sequence
         _pre_moe(layer, w, dsegs, db, Rd, dp)
         _pre_moe(layer, w, psegs, pb, Rp, pp, cuts=cuts)
         pb.mixed[Rp:Rp + Rd].copy_(db.mixed[:Rd])
-        mode, y, wts = moe_block(layer, w, pb, Rp + Rd)
+        mode, y, wts = moe_block(layer, w, pb, Rp + Rd, prompt_only=Rd == 0)
         dp, pp = (mode, y[Rp:], wts[Rp:], db.inj_m), (mode, y[:Rp], wts[:Rp], pb.inj_m)
     return finish(w, w.mixer, db, Rd, dp), finish(w, w.mixer, pb, Rp, pp, logits=bool(ends), ends=ends)
 

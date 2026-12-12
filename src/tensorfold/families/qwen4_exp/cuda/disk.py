@@ -26,7 +26,8 @@ from tensorfold.env_flags import flag
 
 # the environment the prompt kernels read: a state written under other values may not be the bits this run computes
 KERNEL_FLAGS = ("TENSORFOLD_PREFILL_ROWS", "TENSORFOLD_PIECE_SCHEDULE", "TENSORFOLD_LONG_PIECE_TOKENS",
-                "TF_QMMF_FUSED_ROWS", "TF_FLASH_STAGE_AHEAD", "TF_FLASHNEXT_F16_FP8")
+                "TF_QMMF_FUSED_ROWS", "TF_FLASH_STAGE_AHEAD", "TF_FLASHNEXT_F16_FP8",
+                "TENSORFOLD_PROMPT_EXPERTS_W4A4", "TENSORFOLD_W4A4_MIN_ROWS", "TENSORFOLD_W4A4_KEEP_LAYERS")
 BLOCKS = "disk_blocks"           # a kept snapshot's key: its rows' full blocks on disk (disk_states.blocks)
 
 
