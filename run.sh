@@ -30,6 +30,8 @@
 #   QWEN_MODEL, QWEN_FP4_MODEL, QWEN4_MODEL, QWEN27_MODEL, CLEF_MODEL, GLM_MODEL, BOLT_MODEL, LFM2_MODEL, SUPER_MODEL, HY4_MODEL, D1_MODEL   another checkpoint folder under $MODELS
 # Qwen, Qwen FP4, GLM:  STATES=1 (0: kept states stay in memory only)  STATES_GIB=64: what each model's folder in the tensorfold-states volume holds, every build's states together;  STATES_TTL_H=72: hours a state stays unused;  Qwen: STATES_ALL=0: each slot's shortest and longest state go to disk (1: every kept state)
 # Qwen:  CONTEXT=262144  PARALLEL=8 (FP4-Local: 4)  KEPT=4 a stream (TENSORFOLD_KEPT_STATES)  KV=int8  THINK_BUDGET=8000 (0: none)  GUARD=1 (0: no guard; CLEF_MODEL a KnowLine or Clef folder, served under its folder's name, GUARD_NAME another)  GUARD_THRESHOLD=0.6 (Clef: 0.8)  VISION=1 (0: text only)  GRID=4096 (TENSORFOLD_GRID_ANCHORS; 0: off)
+#        DFLASH2=0 (1: a DFlash2 drafter for a stream drafting alone: QWEN_DRAFTER, incoai's by default, DFLASH2_DEPTH=3, DFLASH2_TAPS=mean;
+#        Qwen4: QWEN4_DRAFTER, RadixArk's, DFLASH2_DEPTH=0 (its block's 7), DFLASH2_TAPS=mix)
 # GLM:   CONTEXT=98304   THINK_BUDGET=8000 (0: none)   ANSWER_BUDGET=24576 (thinking off, no max_tokens asked; 0: none)   DRAFTER=cfontes (modal: the MIT one; none: no draft model, then CONTEXT=131072 fits)   COPIES=1 (0: no copy drafts in DFlash2 rounds)
 #        TIMING=0 (1: time the draft steps at start, which the `auto:...` draft chooser needs)
 # Qwen FP4-Local: Qwen's settings, VISION=0 by default (the image tower run.sh converts belongs to the EXL3 pack)
@@ -254,13 +256,23 @@ qwen() {  # [served name] [clef_first: 1 starts Clef before Qwen]
     # the prompt-tail A/B (tf-runs/prefill-gap-1028 M3): TAIL=1 evens the last two pieces, TILE_ROWS=256 the expert tile
     [ -z "${TAIL:-}" ] || flags+=(-e "TENSORFOLD_PROMPT_TAIL=$TAIL")
     [ -z "${TILE_ROWS:-}" ] || flags+=(-e "TENSORFOLD_EXPERT_TILE_ROWS=$TILE_ROWS")
+    # DFLASH2=1: a DFlash2 block drafter beside the MTP head, for a stream drafting alone (qwen4_exp/cuda/dflash2.py).
+    # Flash Next's is incoai's: 3 drafts a round as its card measured them, taps read as the streams' mean it was
+    # trained on (its SGLang capture patch). qwen4_35b names RadixArk's for Qwen4
+    local extra="${EXTRA:-}"
+    if [ "${DFLASH2:-0}" = 1 ]; then
+        local drafter="${QWEN_DRAFTER:-$MODELS/Qwen3.8-Flash-Next-DFlash2-incoai}"
+        [ -e "$drafter/config.json" ] || die "no draft model at $drafter"
+        extra="--drafter $drafter $extra"
+        flags+=(-e "TENSORFOLD_DFLASH2_DEPTH=${DFLASH2_DEPTH-3}" -e "TENSORFOLD_DFLASH2_TAPS=${DFLASH2_TAPS-mean}")
+    fi
     for e in ${TF_ENV:-}; do flags+=(-e "$e"); done          # TF_ENV="K=V ...": settings for an A/B
     [ "${STATES:-1}" = 0 ] || flags+=(-v tensorfold-states:/states -e TENSORFOLD_QWEN_STATES=/states/qwen -e "TENSORFOLD_QWEN_STATES_GIB=${STATES_GIB:-64}" -e "TENSORFOLD_QWEN_STATES_TTL_H=${STATES_TTL_H:-72}" -e "TENSORFOLD_QWEN_STATES_ALL=${STATES_ALL:-0}")
     # 8 streams: eight 6-turn agent sessions put out 51.6 tok/s against 31.6 at 4, and one session the same (tf-runs/
     # agents-1026, EXL3, 2026-10-26)
     serve tensorfold-serve "${flags[@]}" -- "$model" --host 127.0.0.1 --port "$PORT" --name "$name" \
         --context "${CONTEXT:-262144}" --max-tokens "${CONTEXT:-262144}" --parallel "${PARALLEL:-8}" --kv-dtype "${KV:-int8}" \
-        "${vision[@]}" "${guard[@]}" "${budget[@]}" ${EXTRA:-}
+        "${vision[@]}" "${guard[@]}" "${budget[@]}" $extra
     # Clef starts second: it is ready 17 s before Qwen either way, and Qwen's start is the one a switch waits for
     if [ "${GUARD:-1}" != 0 ] && [ "$clef_first" != 1 ]; then
         serve clef-serve -- "$clef" --host 127.0.0.1 --port "$CLEF_PORT" --name "$guard_name" --context 16384
@@ -284,14 +296,10 @@ qwen_fp4() {
 # target until the W1 gates and the TrueScore pair decide (playbook 11.9). bf16 KV: on Qwen4 int8 KV costs teacher-forced
 # KL 0.036/0.171/0.027 against Flash Next's 0.003/0.048/0.0005, and the weights take 29 GB (tf-runs/qwen4-1211 W1b)
 qwen4_35b() {
-    # DFLASH2=1: RadixArk's DFlash2 block drafter beside the MTP head, for a stream drafting alone (qwen4_exp/cuda/dflash2.py)
-    local extra="${EXTRA:-}" drafter="${QWEN4_DRAFTER:-$MODELS/Qwen4-35B-A3B-Dflash2-radixark}"
-    if [ "${DFLASH2:-0}" = 1 ]; then
-        [ -e "$drafter/config.json" ] || die "no draft model at $drafter"
-        extra="--drafter $drafter $extra"
-    fi
-    QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark}" VISION=0 KV="${KV:-bf16}" EXTRA="$extra" \
-        qwen qwen4-35b-a3b
+    # DFLASH2=1: RadixArk's DFlash2 drafter, every draft of its block (depth 0) and taps read from the read-out mix
+    QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark}" VISION=0 KV="${KV:-bf16}" \
+        QWEN_DRAFTER="${QWEN4_DRAFTER:-$MODELS/Qwen4-35B-A3B-Dflash2-radixark}" DFLASH2_DEPTH="${DFLASH2_DEPTH-0}" \
+        DFLASH2_TAPS="${DFLASH2_TAPS-mix}" qwen qwen4-35b-a3b
 }
 
 # The dense 27B: EXL3 3.00bpw puts out 103 tok/s against NVIDIA's NVFP4 at 86 (one stream, six prompt kinds, greedy and

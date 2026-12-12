@@ -1,9 +1,13 @@
 """DFlash2 block drafts for this family's targets (Qwen4-35B-A3B, Flash Next): GLM's drafter (``glm5_next/cuda/dflash2.py``) over this family's taps,
 embedding and draft head. Drafts only propose and the target verifies them, so replies stay serial decoding's.
 
-Taps: a checkpoint's ``target_layer_ids`` L name the hyper-connection read-out that enters layer L + 1's attention
-(upstream TensorFold's ``dflash2_taps_test.zig``: "id L keeps layer L's output, the mix entering layer L + 1"). RadixArk's
-Qwen4 drafter reads ids 19, 23, 27, 31 and 35 of the 40 layers; the checkpoint's config names the ids and widths. Its five layers attend a sliding window of 2,048 rows,
+Taps: a checkpoint's ``target_layer_ids`` L name layer L's output, read one of two ways (TENSORFOLD_DFLASH2_TAPS).
+"mix", the default, is the hyper-connection read-out that enters layer L + 1's attention (upstream TensorFold's
+``dflash2_taps_test.zig``: "id L keeps layer L's output, the mix entering layer L + 1"). "mean" is the plain mean of
+the four streams after layer L, which incoai's Flash Next drafter was trained on (its SGLang capture patch,
+``patches/qwen38-dflash2-capture.patch``: "completed, zero-based layer outputs, averaged over the four
+hyper-connection streams"). RadixArk's Qwen4 drafter reads ids 19, 23, 27, 31 and 35 of the 40 layers, incoai's
+Flash Next drafter 5, 15, 25, 35 and 45 of 48; the checkpoint's config names the ids and widths. Its five layers attend a sliding window of 2,048 rows,
 so only a reply's last 2,047 committed taps reach a draft whatever the context: the context sits in a ring of
 ``draft_ring_rows`` rows (2,112, 10.8 MB). The drafter counts positions from where its context starts. RoPE sees only
 the distance between a block and its context, so a resumed or rebuilt context drafts as one carried from row 0.
@@ -21,6 +25,7 @@ import torch
 from tensorfold.families.glm5_next.cuda import dflash2 as glm
 
 DEPTH_ENV, CONFIDENCE_ENV = "TENSORFOLD_DFLASH2_DEPTH", "TENSORFOLD_DFLASH2_CONFIDENCE"
+TAPS_ENV, TAP_MODES = "TENSORFOLD_DFLASH2_TAPS", ("mix", "mean")
 CONFIDENCE = 0.3            # GLM's DFlash2 chain cut: stop before a draft once the chain's selector product is below
 
 
@@ -55,6 +60,16 @@ def settings() -> tuple[int, float]:
     return depth, confidence
 
 
+def tap_mode() -> str:
+    """TENSORFOLD_DFLASH2_TAPS: "mix" (unset or empty) or "mean", the layer output a checkpoint was trained on (see
+    the module's note). A wrong mode keeps replies exact and only lowers acceptance. Anything else stops the start."""
+
+    value = os.environ.get(TAPS_ENV, "").strip() or TAP_MODES[0]
+    if value not in TAP_MODES:
+        raise ValueError(f"{TAPS_ENV}: {' or '.join(TAP_MODES)}, not {value!r}")
+    return value
+
+
 class Drafter(glm.Drafter):
     """GLM's drafter on one GPU, its block embedded by this family and scored by the target's draft head (the MTP
     head's vocabulary subset, 4-bit) or, without one, its full head."""
@@ -74,6 +89,7 @@ class Drafter(glm.Drafter):
                                   dtype=torch.bfloat16, device=self.dev)
         depth, self.confidence = settings()
         self.depth = min(depth or self.block - 1, self.block - 1)
+        self.mean_taps = tap_mode() == "mean"           # set_taps: the streams' mean in place of the read-out
         self.owner: tuple[int, int] | None = None      # (stream id, its taps in the context) under --parallel
 
     def _embed_block(self, x: torch.Tensor) -> None:
@@ -121,12 +137,14 @@ class Drafter(glm.Drafter):
         return self.propose(pending, min(self.depth, room), sampling, self.confidence, first=position)
 
 
-def set_taps(b, tapped: tuple[int, ...], hidden: int) -> None:
-    """Give a buffer set its tap rows [rows, taps * hidden]; every forward through it then fills them."""
+def set_taps(b, tapped: tuple[int, ...], hidden: int, *, mean: bool = False) -> None:
+    """Give a buffer set its tap rows [rows, taps * hidden]; every forward through it then fills them, with the
+    hyper-connection read-out or (``mean``) the mean of the streams (``forward._pre_moe``)."""
 
     b.taps = torch.empty((b.rows, len(tapped) * hidden), dtype=torch.bfloat16, device=b.ids.device)
     b.tap_at = {layer: k for k, layer in enumerate(tapped)}
     b.tap_width = hidden
+    b.tap_mean = bool(mean)
 
 
 class TapRing:

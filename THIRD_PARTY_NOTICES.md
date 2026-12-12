@@ -92,8 +92,14 @@ DFlash2 drafter, Apache License 2.0. Qwen4's DFlash2 taps (`families/qwen4_exp/c
 outputs that upstream [TensorFold](https://github.com/ashhart/TensorFold)'s Zig `qwen4/dflash2` reads: tap id L is
 the hyper-connection read-out entering layer L + 1. No upstream code is included.
 
+`tests/fixtures/qwen4_exp/dflash2_flashnext_config.json` is the unmodified `config.json` of
+[incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) (revision a22a1744e8),
+Apache License 2.0. Its taps under `TENSORFOLD_DFLASH2_TAPS=mean` follow that repository's
+`patches/qwen38-dflash2-capture.patch`: tap id L is the mean of the four hyper-connection streams after layer L. No
+code from the patch is included.
+
 TensorFold ships no model weights. The `z-lab/Qwen3.8-27B-DFlash2` model card states Apache-2.0, and so do RadixArk's
-Qwen4-35B-A3B DFlash2 model card and LICENSE file.
+Qwen4-35B-A3B DFlash2 model card and LICENSE file, and incoai's Qwen3.8-Flash-Next-DFlash2 model card.
 The optional `incoai/GLM-5.3-Flash-DFlash2` model card states CC BY-NC-ND 4.0, for non-commercial use
 without derivatives. Each checkpoint keeps its own license.
 

@@ -47,7 +47,7 @@ class PromptPasses:
         live = any(not s.done for s in self.streams.values())
         rows = self.prefill_rows if live else piece_rows(
             self.prefill_rows, sum(len(s.prompt) - self.fills[s.sid][2] for s in self.filling))
-        return pass_limit(rows, live, self.share, self.round_s, self.row_s, PASS_MIN)
+        return pass_limit(rows, live, self.share, self.round_s, self.row_s, PASS_MIN, getattr(self, "gap_s", 0.0))
 
     def _waiting_request(self) -> bool:
         """Both ranks use the leader's sampled arrival decision; one GPU reads its queue directly."""
@@ -335,7 +335,7 @@ class PromptPasses:
         if not mtp or s.count <= 1:
             return
         st = s.st
-        room = min(self.depth, s.count - 1)
+        room = min(self._depth_now(), s.count - 1)
         copied = s.copies.chain(s.count - 1) if s.copies is not None and not s.forced else []
         if s.forced:
             absorb(e, last, [first])

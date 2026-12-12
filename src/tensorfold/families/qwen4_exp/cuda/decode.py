@@ -162,10 +162,11 @@ class Engine:
 
     def __init__(self, w: Weights, *, capacity: int = 4096, max_rows: int = 8, prefill_rows: int = PREFILL_ROWS,
                  graphs: bool = False, kv_dtype: str = "bf16", graph_rows: int | None = None,
-                 taps: tuple[int, ...] = ()) -> None:
+                 taps: tuple[int, ...] = (), tap_mean: bool = False) -> None:
         """``graph_rows``: the widest window graphs capture (default ``max_rows``); wider ones run eagerly. ``taps``:
         the layers whose attention read-out a DFlash2 drafter reads (``dflash2.Drafter.tapped``), kept by every
-        decode window and prompt chunk in ``buf.taps`` and ``pbuf.taps``."""
+        decode window and prompt chunk in ``buf.taps`` and ``pbuf.taps`` (``tap_mean``: the streams' mean,
+        ``dflash2.Drafter.mean_taps``)."""
         self.w = w
         self.capacity = capacity
         self.rows, self.prefill_rows = max_rows, prefill_rows
@@ -176,8 +177,8 @@ class Engine:
         if taps:                                                          # before any graph capture
             from .dflash2 import set_taps
 
-            set_taps(self.buf, tuple(taps), w.cfg.hidden)
-            set_taps(self.pbuf, tuple(taps), w.cfg.hidden)
+            set_taps(self.buf, tuple(taps), w.cfg.hidden, mean=tap_mean)
+            set_taps(self.pbuf, tuple(taps), w.cfg.hidden, mean=tap_mean)
         self.st = State(w, capacity, max_rows, kv_dtype)
         self.graphs = None
         if graphs:

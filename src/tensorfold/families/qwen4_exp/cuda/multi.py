@@ -58,9 +58,12 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
                  stop_eos: bool = True, keep: int = 8, kv_dtype: str = "bf16", prefill_rows: int = PREFILL_ROWS,
                  share: float = SHARE, points=None, graphs: bool = True, vision=None, workspace_bytes: int = 0,
                  copy: bool = True, spec=None, count_drafters: bool = False, end_anchor: bool = False,
-                 copy_rows: int | None = None, drafter=None) -> None:
+                 copy_rows: int | None = None, drafter=None, depths: tuple[tuple[int, int], ...] = (),
+                 gap_s: float = 0.0) -> None:
         """``drafter`` (DFlash2, one GPU): a stream that drafts alone in its round drafts the block's chain in place of
-        the MTP chain, from its own last committed taps (``dflash2.follow``); the MTP head still absorbs every row."""
+        the MTP chain, from its own last committed taps (``dflash2.follow``); the MTP head still absorbs every row.
+        ``depths`` (TENSORFOLD_DRAFT_DEPTHS, ``draft_depths``): an MTP chain's depth by the streams decoding, at most
+        ``depth``. ``gap_s`` (TENSORFOLD_DECODE_GAP_MS): passes beside live streams sized to that gap between tokens."""
         self.link = self.follower = None
         # staircut.py's Speculation: each stream's chain depth and plain rounds (None: the fixed confidence cut)
         self.spec = spec if w.comm is None else None
@@ -81,6 +84,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         self.converged, self.prefill_rows = converges(w), prefill_rows
         # rounds beside a filling prompt size its pass so decoding keeps ``share`` of the pass's time (0: whole passes)
         self.share, self.round_s, self.row_s = share, None, None
+        self.gap_s = float(gap_s)
+        self.depths = tuple((n, min(d, depth)) for n, d in depths)
         self.buf = Buffers(w, rows, capacity, moe_prefill=True)
         self.mbuf = Buffers(w, rows, capacity) if w.mtp is not None else None
         self.pbuf = Buffers(w, prefill_rows + (rows if self.converged else 0), capacity, prefill=True)
@@ -99,7 +104,7 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             from .dflash2 import TapRing, set_taps
 
             for b in (self.buf, self.pbuf) + ((self.solo.buf,) if self.solo is not None else ()):
-                set_taps(b, self.drafter.tapped, w.cfg.hidden)
+                set_taps(b, self.drafter.tapped, w.cfg.hidden, mean=self.drafter.mean_taps)
             self.ring_pool = [TapRing(self.drafter.window, self.buf.taps.shape[1], w.device) for _ in range(slots)]
         # a gate's cut inside a live stream (_spliced): its fix rides as drafts, which one GPU's MTP rounds carry
         self.splices = w.comm is None and depth > 0 and self.mbuf is not None
@@ -120,6 +125,15 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         self.draft_host = w.draft_ids.cpu().numpy() if w.draft_ids is not None else None
         self.kept: list[tuple[list[int], State, dict, torch.Tensor | None]] = []   # (ids, slot, snapshot, tail)
         self.keep = keep
+
+    def _depth_now(self) -> int:
+        """An MTP chain's most drafts this round: ``depths``'s for the streams decoding, else ``depth``."""
+
+        if not getattr(self, "depths", ()):
+            return self.depth
+        from .draft_depths import depth_for
+
+        return depth_for(self.depths, sum(1 for s in self.streams.values() if not s.done))
 
     def _busy(self) -> set[int]:
         return {id(s.st) for s in [*self.streams.values(), *self.filling]}
@@ -660,7 +674,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         for s, _, _ in streams:
             s.drafts, s.drafter = [], "mtp"
         left = {s.sid: s.count - len(s.out) - len(keep) for s, _, keep in streams}
-        room = {sid: min(self.depth, n) for sid, n in left.items()}
+        most = self._depth_now()
+        room = {sid: min(most, n) for sid, n in left.items()}
         todo = [(s, a0, keep) for s, a0, keep in streams if room[s.sid] > 0 and self.mbuf is not None]
         if not todo:
             return

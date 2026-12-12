@@ -404,10 +404,18 @@ def _tap(b: Buffers, i: int) -> torch.Tensor | None:
     return None if k is None else b.taps[:, k * b.tap_width:(k + 1) * b.tap_width]
 
 
+def _keep_tap(tap: torch.Tensor, b: Buffers, R: int, streams: int) -> None:
+    """A DFlash2 tap's rows: the read-out ``b.mixed`` entering the layer, or with ``b.tap_mean`` the mean of the
+    streams ``b.h`` that hold the layer before's output (bf16, as incoai's SGLang capture takes it)."""
+
+    tap[:R].copy_(b.h[:R].view(R, streams, -1).mean(dim=1) if getattr(b, "tap_mean", False) else b.mixed[:R])
+
+
 def _pre_moe(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int, pending, *, mtp: bool = False,
              context: int | None = None, cuts: Sequence[Cut] = (), tap: torch.Tensor | None = None) -> None:
     """A decoder layer up to its experts' input b.mixed[:R]: the n-gram branch, the mixer and both hyper-connections.
-    ``tap``: rows that keep the attention read-out entering the layer (a DFlash2 tap of the layer before)."""
+    ``tap``: rows that keep the layer before's output (a DFlash2 tap): the attention read-out entering this layer, or
+    with ``b.tap_mean`` the mean of the streams, whose write-back the hyper-connection block has just done."""
 
     c = w.cfg
     h = b.h
@@ -425,7 +433,7 @@ def _pre_moe(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int,
         else:
             hc_block(layer.attn_hc, b, R, c.eps, c.streams, c.low, mode, inj[:R], b.inj_a, h, branch=a)
     if tap is not None:
-        tap[:R].copy_(b.mixed[:R])
+        _keep_tap(tap, b, R, c.streams)
     if layer.linear:
         mode, branch = gdn_block(layer, w, segs, b, R, cuts)
     else:

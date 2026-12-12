@@ -262,6 +262,17 @@ def cuda_engine(model_dir: str | Path, *, drafter: str = "", tp: int = 1, rank: 
     if kv_dtype not in CUDA_KV_DTYPES:       # refuse an unknown cache before any weight is read (no torch import)
         raise ValueError(f"kv-dtype {kv_dtype!r}: this engine serves {' or '.join(CUDA_KV_DTYPES)}")
     depth = 0 if no_drafts else DEPTH if mtp_drafts is None else int(mtp_drafts)
+    from .cuda import draft_depths
+
+    streams = max(1, int(options.get("parallel") or 1))
+    depths = draft_depths.read() if depth else ()      # TENSORFOLD_DRAFT_DEPTHS: depth by live streams
+    if depths:
+        # one stream takes the table's first depth; --parallel sizes its windows for the deepest and cuts by round
+        deepest = draft_depths.most(depths) if streams > 1 else draft_depths.depth_for(depths, 1)
+        if mtp_drafts is not None and int(mtp_drafts) < deepest:
+            raise ValueError(f"{draft_depths.ENV} drafts up to {deepest} a round, past --mtp-drafts {mtp_drafts}: "
+                             "raise --mtp-drafts or drop it")
+        depth = deepest
     if depth and not has_mtp(Path(model_dir)):
         raise ValueError(f"this checkpoint has no MTP head, which {TITLE}'s CUDA engine drafts with ({MODELS[0]} "
                          "has one): without it every round would decode one token. Serve a checkpoint with the "
@@ -269,7 +280,7 @@ def cuda_engine(model_dir: str | Path, *, drafter: str = "", tp: int = 1, rank: 
     confidence = CONFIDENCE if mtp_confidence is None else float(mtp_confidence)
     return FlashNextEngine(Path(model_dir), depth=depth, confidence=confidence, max_len=context,
                            context_explicit=options.get("context_explicit"), tp=int(tp), rank=int(rank),
-                           master=master, port=int(master_port), streams=max(1, int(options.get("parallel") or 1)),
+                           master=master, port=int(master_port), streams=streams, depths=depths,
                            ple_on_ssd=ple_on_ssd, kv_dtype=kv_dtype,
                            share=0.0 if decode_share is None else float(decode_share),
                            vision=bool(options.get("vision", False)),
