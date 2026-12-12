@@ -10,6 +10,9 @@ GitHub has the full notes and the measurements behind them.
   `generation_config.json`. A reply came back as `"OK<|im_end|>\n"`.
 - **`run.sh` serves the thinking guard's decision model under its folder's name.** KnowLine-4B had answered as `clef`
   since it took Clef-Flash's place; it is now `knowline-4b-gen5.5`, and Clef-Flash is `clef-flash`.
+- **`run.sh` names the thinking guard neutrally.** `GUARD_MODEL` and `GUARD_PORT` set the decision model and its port,
+  and its container is `guard-serve`. `CLEF_MODEL` and `CLEF_PORT` still work when the new names are unset, and
+  `./run.sh stop` and `status` still find a `clef-serve` container an older checkout started.
 - **A chat request's `thinking_prefill` starts the think block with its text (CUDA).** On Qwen3.8 Flash Next a
   Pólya prompt with `"## 1. Understand the problem\n"` prefilled followed all four steps in 66 of 80 replies,
   against 21 of 91 without it, with 43% fewer thinking tokens (5 Nov 2026).

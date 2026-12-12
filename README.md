@@ -109,7 +109,7 @@ that change them. Three choices need a word:
 
 | Addition | Effect, measured on one DGX Spark |
 | --- | --- |
-| Clef thinking guard (`--thinking-guard URL`) | A decision model closes the think block once the reasoning holds a complete derivation |
+| Thinking guard (`--thinking-guard URL`) | A decision model closes the think block once the reasoning holds a complete derivation |
 | The close is written into the live stream | No second prompt pass on a close: 0 s against 356 s over 58 closes; TrueScore 88.2 and 88.4 against 88.9 |
 | Clef decision serving (`/v1/systemone`, decision sessions) | Clef and Clef-Flash served by `tensorfold serve`, checks about 0.3 s each |
 | `continue_final_message` | A request continues the last assistant turn |
@@ -139,16 +139,17 @@ tree on Flash Next was not built: TandemLLM's dense 27B verifies 16 rows in the 
 make each row past 7 cost 1.8 to 1.9 ms on real tokens, so a sibling row must add 0.20 tokens a round to pay. Long
 copies, whose rows nearly all land, are what that cost favours, which is where the copy windows came from.
 
-## Clef as a thinking control
+## A decision model as a thinking control
 
 The idea is [@outcastofmusic](https://github.com/outcastofmusic)'s: a small decision model watches a larger model
-think and stops it when the answer is already derived. After each paragraph of reasoning, the server asks
-[Clef-Flash](https://huggingface.co/Cloudflare/clef-flash) one question: "Does the reasoning so far contain a complete
-derivation of the final answer?" A probability of 0.8 or more closes the think block at the next paragraph end. A
-paragraph is checked only when 128 reasoning tokens have passed since the last check.
+think and stops it when the answer is already derived. After each paragraph of reasoning, the server asks the
+decision model one question: "Does the reasoning so far contain a complete derivation of the final answer?" A
+probability at the threshold or above closes the think block at the next paragraph end. A paragraph is checked only
+when 128 reasoning tokens have passed since the last check. `run.sh` serves PelaAI's
+[KnowLine-4B](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5) as the decision model, at a threshold of 0.6.
 
-Measured on spark-bench TrueScore, 76 scenarios x 2 repeats, thinking on, 2026-10-10, both runs under an 8,000-token
-thinking budget:
+The guard was first measured with [Clef-Flash](https://huggingface.co/Cloudflare/clef-flash) at 0.8, on spark-bench
+TrueScore, 76 scenarios x 2 repeats, thinking on, 2026-10-10, both runs under an 8,000-token thinking budget:
 
 | Run | TrueScore | Request time | Tokens generated | Reasoning text |
 | --- | --- | --- | --- | --- |
@@ -160,19 +161,20 @@ over scenarios, is +0.9 with a 95% interval of [-0.9, +3.1], so quality holds. P
 `--thinking-budget`: without a budget, one coding task thought for 26,243 tokens because Clef never rated it above
 0.75.
 
-Since 2026-11-04 `run.sh` starts PelaAI's [KnowLine-4B](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5) in
-Clef-Flash's place, at a threshold of 0.6. It answers from its label logits through the same routes. On 336 labelled
-decision questions it got 334 right against Clef-Flash's 313, a paired +6.2 points [+3.5, +9.1]. On the guard's
-reasoning prefixes it caught 72/72 complete states with 0/132 early cuts, and with it as the guard 16/16 replies came
-out identical to Clef-Flash's. It serves in 13.0 GiB against Clef-Flash's 20-22, and answers a fresh 230-token
-question in 57 ms against 90. `CLEF_MODEL=~/models/clef-flash ./run.sh` (after `./prepare.sh clef-flash`) brings
-Clef-Flash back at 0.8. The decision model answers to its folder's name, `knowline-4b-gen5.5` or `clef-flash`, so
+KnowLine-4B took Clef-Flash's place on 2026-11-04. It answers from its label logits through the same routes. On 336
+labelled decision questions it got 334 right against Clef-Flash's 313, a paired +6.2 points [+3.5, +9.1]. On the
+guard's reasoning prefixes it caught 72/72 complete states with 0/132 early cuts, and with it as the guard 16/16
+replies came out identical to Clef-Flash's. It serves in 13.0 GiB against Clef-Flash's 20-22, and answers a fresh
+230-token question in 57 ms against 90. `GUARD_MODEL=~/models/clef-flash ./run.sh` (after `./prepare.sh clef-flash`)
+brings Clef-Flash back at 0.8. `GUARD_MODEL` and `GUARD_PORT` were `CLEF_MODEL` and `CLEF_PORT` until 2026-12-12, and
+the old names still work. The decision model answers to its folder's name, `knowline-4b-gen5.5` or `clef-flash`, so
 `/v1/models` and the gateway's model list say which one runs.
 
 ```bash
-tensorfold serve ~/models/clef-flash --port 30001 --name clef --context 16384          # the decision model
+tensorfold serve ~/models/KnowLine-4B-Gen5.5-serve --port 30001 --name knowline-4b-gen5.5 --context 16384   # the decision model
 tensorfold serve ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw --port 30000 --parallel 4 --kv-dtype int8 \
-    --thinking-guard http://127.0.0.1:30001/v1 --thinking-budget 8000
+    --thinking-guard http://127.0.0.1:30001/v1 --thinking-guard-model knowline-4b-gen5.5 \
+    --thinking-guard-threshold 0.6 --thinking-budget 8000
 ```
 
 A request turns the guard off with `"thinking_guard": false` and sets its own budget with `"thinking_budget"`. GLM-5.3
@@ -192,8 +194,9 @@ servers with these flags. `./run.sh glm-5.3-flash` serves GLM with `--thinking-b
   checks on one Spark. The fork reimplemented some of its ideas behind flags and copied no code.
 - **[sxuff/glm53-flash-single-gb10](https://github.com/sxuff/glm53-flash-single-gb10)** supplied the four patches
   that run GLM-5.3 Flash on a single GB10. The fork ports them from v0.6.5 onto `python-0.6`.
-- **[Cloudflare/clef](https://huggingface.co/Cloudflare/clef)** and Clef-Flash are the decision models behind the
-  thinking guard.
+- **[PelaAI/KnowLine-4B](https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5)** is the decision model behind the
+  thinking guard since 2026-11-04. **[Cloudflare/clef](https://huggingface.co/Cloudflare/clef)** and Clef-Flash were
+  the decision models before it, and the joint schema route still serves them.
 - **[turboderp](https://huggingface.co/turboderp)** made the EXL3 quantizations of both models, and
   **[0xSero/GLM-5.3-Flash-EXL3-Spark](https://huggingface.co/0xSero/GLM-5.3-Flash-EXL3-Spark)** is the Mosaic 12L
   mix of them that fits one Spark.

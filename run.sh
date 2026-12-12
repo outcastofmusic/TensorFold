@@ -21,18 +21,18 @@
 #
 # Settings (environment):
 #   MODELS=~/models            where prepare.sh put the checkpoints
-#   PORT=30000                 the model's port;  CLEF_PORT=30001 the guard's;  BACKEND_PORT=30002 the model's under swap
+#   PORT=30000                 the model's port;  GUARD_PORT=30001 the guard's;  BACKEND_PORT=30002 the model's under swap
 #   D1=0 (1: start the d1 decision sidecar)  D1_PORT=30003  D1_CONTEXT=4096: the most tokens one decision reads (state and question)
 #   SWAP_DRAIN=600  SWAP_HOLD=0  SWAP_TIMEOUT=3600  SWAP_PERSIST=120   swap.py's waits, in seconds (its header says what each does)
 #   TF_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 #   EXTRA="..."                more `tensorfold serve` flags
-#   QWEN_MODEL, QWEN_FP4_MODEL, QWEN27_MODEL, CLEF_MODEL, GLM_MODEL, BOLT_MODEL, LFM2_MODEL, SUPER_MODEL, HY4_MODEL, D1_MODEL   another checkpoint folder under $MODELS
+#   QWEN_MODEL, QWEN_FP4_MODEL, QWEN27_MODEL, GUARD_MODEL, GLM_MODEL, BOLT_MODEL, LFM2_MODEL, SUPER_MODEL, HY4_MODEL, D1_MODEL   another checkpoint folder under $MODELS
 # Qwen, Qwen FP4, GLM:  STATES=1 (0: kept states stay in memory only)  STATES_GIB=64: what each model's folder in the tensorfold-states volume holds, every build's states together;  STATES_TTL_H=72: hours a state stays unused;  Qwen: STATES_ALL=0: each slot's shortest and longest state go to disk (1: every kept state)
-# Qwen:  CONTEXT=262144  PARALLEL=8 (FP4-Local: 4)  KEPT=4 a stream (TENSORFOLD_KEPT_STATES)  KV=int8  THINK_BUDGET=8000 (0: none)  GUARD=1 (0: no guard; CLEF_MODEL a KnowLine or Clef folder, served under its folder's name, GUARD_NAME another)  GUARD_THRESHOLD=0.6 (Clef: 0.8)  VISION=1 (0: text only)  GRID=4096 (TENSORFOLD_GRID_ANCHORS; 0: off)
+# Qwen:  CONTEXT=262144  PARALLEL=8 (FP4-Local: 4)  KEPT=4 a stream (TENSORFOLD_KEPT_STATES)  KV=int8  THINK_BUDGET=8000 (0: none)  GUARD=1 (0: no guard; GUARD_MODEL a KnowLine or Clef folder, served under its folder's name, GUARD_NAME another)  GUARD_THRESHOLD=0.6 (Clef: 0.8)  VISION=1 (0: text only)  GRID=4096 (TENSORFOLD_GRID_ANCHORS; 0: off)
 # GLM:   CONTEXT=98304   THINK_BUDGET=8000 (0: none)   ANSWER_BUDGET=24576 (thinking off, no max_tokens asked; 0: none)   DRAFTER=cfontes (modal: the MIT one; none: no draft model, then CONTEXT=131072 fits)   COPIES=1 (0: no copy drafts in DFlash2 rounds)
 #        TIMING=0 (1: time the draft steps at start, which the `auto:...` draft chooser needs)
 # Qwen FP4-Local: Qwen's settings, VISION=0 by default (the image tower run.sh converts belongs to the EXL3 pack)
-# Qwen 27B: CONTEXT=262144 (KV 64 KiB a token)  PARALLEL=8 (1: one stream)  THINK_BUDGET=8000 (0: none); no Clef, no disk states
+# Qwen 27B: CONTEXT=262144 (KV 64 KiB a token)  PARALLEL=8 (1: one stream)  THINK_BUDGET=8000 (0: none); no guard, no disk states
 # Hy4:   CONTEXT=65536  THINK_BUDGET=8000  HY4_DRAFT_HEAD=nvfp4  HY4_ADAPTIVE=1  HY4_FLOOR=0.15  HY4_KEYED=1  HY4_DEPTH=5
 #        HY4_COPY=qwen (glm: GLM's copy rule)  HY4_TRUNK=Hy4-flash-trunk-v2g (a folder under $MODELS: NVFP4 trunk
 #        from the BF16 release; empty: the pack's own)  HY4_TRUNK_ONLY= / HY4_TRUNK_SKIP=o_proj with the default trunk
@@ -41,7 +41,7 @@
 # Bolt:  CONTEXT=131072 (a stream's KV is 8 KiB a token)  THINK_BUDGET=8000 (0: none); no disk states, one stream
 # LFM2:  CONTEXT=131072 (KV 20 KiB a token)  THINK_BUDGET=8000 (0: none); one stream, no drafts, no disk states.
 #        LFM Open License v1.0: commercial use is licensed only under US$10M annual revenue
-# Super: CONTEXT=131072  THINK_BUDGET=8000 (0: none); --precision checkpoint, --vision, MTP drafts; no Clef, no disk states
+# Super: CONTEXT=131072  THINK_BUDGET=8000 (0: none); --precision checkpoint, --vision, MTP drafts; no guard, no disk states
 #        NATIVE=$MODELS/tensorfold-1.2.2-linux-aarch64: the native server's bin/ and lib/ (./prepare.sh nemotron-3.5-super)
 set -euo pipefail
 shopt -s inherit_errexit            # a failure inside $(image) stops the caller too
@@ -49,10 +49,13 @@ shopt -s inherit_errexit            # a failure inside $(image) stops the caller
 MODELS="${MODELS:-$HOME/models}"
 BASE="${TF_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
 PORT="${PORT:-30000}"
-CLEF_PORT="${CLEF_PORT:-30001}"
+# GUARD_MODEL, GUARD_PORT and the guard-serve container were CLEF_MODEL, CLEF_PORT and clef-serve until 12 Dec; the old
+# names still work, and stop and status still find a clef-serve an older checkout started
+GUARD_PORT="${GUARD_PORT:-${CLEF_PORT:-30001}}"
+GUARD_MODEL="${GUARD_MODEL:-${CLEF_MODEL:-}}"
 D1_PORT="${D1_PORT:-30003}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
-NAMES="tensorfold-serve clef-serve tensorfold-q27 tensorfold-glm tensorfold-bolt tensorfold-lfm2 tensorfold-super tensorfold-hy4 d1-serve tensorfold-build"
+NAMES="tensorfold-serve guard-serve clef-serve tensorfold-q27 tensorfold-glm tensorfold-bolt tensorfold-lfm2 tensorfold-super tensorfold-hy4 d1-serve tensorfold-build"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/tensorfold-run"
 
 die() { echo "run: $*" >&2; exit 1; }
@@ -64,7 +67,7 @@ uncache() {  # drop the served checkpoints' files from the page cache (they stay
     local f
     for f in "$MODELS"/{Qwen3.8-Flash-Next-exl3-3.05bpw,Qwen3.8-Flash-Next-FP4-Local,Qwen3.8-27B-exl3-3.00bpw,Qwen3.8-27B-DFlash2,KnowLine-4B-Gen5.5,clef-flash,glm53-flash-mosaic-12l,glm53-flash-sushi-experts-mosaic-dense,GLM-5.3-Flash-DFlash*,Nemotron-3.5-Bolt-74B-A9B-24GB*,LFM2.5-24B-A2B-FP8,NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4,Hy4-flash-NVFP4,d1-3B}/*.safetensors \
              "$MODELS"/Qwen3.8-Flash-Next-FP4-Local/tensors/*.safetensors \
-             "${QWEN_MODEL:-}"/*.safetensors "${QWEN_FP4_MODEL:-}"/*.safetensors "${QWEN27_MODEL:-}"/*.safetensors "${CLEF_MODEL:-}"/*.safetensors \
+             "${QWEN_MODEL:-}"/*.safetensors "${QWEN_FP4_MODEL:-}"/*.safetensors "${QWEN27_MODEL:-}"/*.safetensors "$GUARD_MODEL"/*.safetensors \
              "${GLM_MODEL:-}"/*.safetensors "${BOLT_MODEL:-}"/*.safetensors "${LFM2_MODEL:-}"/*.safetensors \
              "${SUPER_MODEL:-}"/*.safetensors "${HY4_MODEL:-}"/*.safetensors "${D1_MODEL:-}"/*.safetensors; do
         [ -f "$f" ] && dd if="$f" iflag=nocache count=0 status=none 2>/dev/null
@@ -215,36 +218,37 @@ d1() {
     echo "run: d1-serve exited while loading; the model serves without it" >&2
 }
 
-qwen() {  # [served name] [clef_first: 1 starts Clef before Qwen]
-    local model="${QWEN_MODEL:-$MODELS/Qwen3.8-Flash-Next-exl3-3.05bpw}" clef="${CLEF_MODEL:-$MODELS/KnowLine-4B-Gen5.5-serve}"
+qwen() {  # [served name] [clef_first: 1 starts the decision model before Qwen]
+    local model="${QWEN_MODEL:-$MODELS/Qwen3.8-Flash-Next-exl3-3.05bpw}" guard_dir="${GUARD_MODEL:-$MODELS/KnowLine-4B-Gen5.5-serve}"
     local name="${1:-qwen3.8-flash-next}" clef_first="${2:-0}"
     local tower="$MODELS/Qwen3.8-Flash-Next-exl3-3.05bpw-vision/vision-f16-v3.safetensors"
     [ -e "$model/config.json" ] || die "no checkpoint at $model (run ./prepare.sh qwen-flash-next)"
     # checked before anything stops: a missing guard must leave the running model loaded
-    [ "${GUARD:-1}" = 0 ] || [ -e "$clef/joint_head.safetensors" ] || [ -e "$clef/label_readout.json" ] \
-        || die "no decision model at $clef (run ./prepare.sh knowline, or GUARD=0)"
+    [ "${GUARD:-1}" = 0 ] || [ -e "$guard_dir/joint_head.safetensors" ] || [ -e "$guard_dir/label_readout.json" ] \
+        || die "no decision model at $guard_dir (run ./prepare.sh knowline, or GUARD=0)"
     # KnowLine-4B (label logits) says yes lower than Clef-Flash: at 0.6 it caught 72/72 complete states with 0/132
     # early cuts, at 0.8 only 61/72; Clef-Flash at 0.8 72/72 with 1/132 (notes tf-runs/decision-models-1104)
     local threshold="${GUARD_THRESHOLD:-0.8}"
     # the decision model answers to its own folder's name (KnowLine-4B-Gen5.5-serve: knowline-4b-gen5.5), so the
     # engine's /v1/models and the gateway's list say which one runs
-    local guard_name; guard_name=$(basename "$clef"); guard_name="${GUARD_NAME:-${guard_name%-serve}}"; guard_name="${guard_name,,}"
-    [ -n "${GUARD_THRESHOLD:-}" ] || [ ! -e "$clef/label_readout.json" ] || threshold=0.6
+    local guard_name; guard_name=$(basename "$guard_dir"); guard_name="${GUARD_NAME:-${guard_name%-serve}}"; guard_name="${guard_name,,}"
+    [ -n "${GUARD_THRESHOLD:-}" ] || [ ! -e "$guard_dir/label_readout.json" ] || threshold=0.6
     IMAGE=$(image)
     stop_all
     local guard=() budget=() vision=() flags=()
-    [ "${GUARD:-1}" = 0 ] || guard=(--thinking-guard "http://127.0.0.1:$CLEF_PORT/v1" --thinking-guard-model "$guard_name" --thinking-guard-threshold "$threshold")
+    [ "${GUARD:-1}" = 0 ] || guard=(--thinking-guard "http://127.0.0.1:$GUARD_PORT/v1" --thinking-guard-model "$guard_name" --thinking-guard-threshold "$threshold")
     [ "${THINK_BUDGET:-8000}" = 0 ] || budget=(--thinking-budget "${THINK_BUDGET:-8000}")
     if [ "${VISION:-1}" != 0 ] && [ -e "$tower" ]; then
         vision=(--vision); flags=(-e "TENSORFOLD_VISION_WEIGHTS=$tower")
     fi
     # kept prompt states also go to disk, so a conversation's next turn after a swap or restart reads its state back;
     # Qwen's folder sits beside GLM's checkpoint folders, each holding a subfolder per checkpoint and build
-    # FP4-Local's weights leave Clef no room behind Qwen's reserve ("cannot fit requested context 16384"), so Clef starts
-    # first there and Qwen's admission sizes its caches around it: 10.1 GiB for caches, 21 GiB left (2026-10-17)
+    # FP4-Local's weights left Clef-Flash no room behind Qwen's reserve ("cannot fit requested context 16384"), so the
+    # decision model starts first there and Qwen's admission sizes its caches around it: 10.1 GiB for caches, 21 GiB
+    # left with Clef-Flash (2026-10-17)
     if [ "${GUARD:-1}" != 0 ] && [ "$clef_first" = 1 ]; then
-        serve clef-serve -- "$clef" --host 127.0.0.1 --port "$CLEF_PORT" --name "$guard_name" --context 16384
-        wait_ready clef-serve "$CLEF_PORT" || failed clef-serve
+        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        wait_ready guard-serve "$GUARD_PORT" || failed guard-serve
     fi
     [ -z "${KEPT:-}" ] || flags+=(-e "TENSORFOLD_KEPT_STATES=$KEPT")
     # prompt states at every 4,096th token too, so a long document re-sent with a new question resumes: 128k first
@@ -260,10 +264,10 @@ qwen() {  # [served name] [clef_first: 1 starts Clef before Qwen]
     serve tensorfold-serve "${flags[@]}" -- "$model" --host 127.0.0.1 --port "$PORT" --name "$name" \
         --context "${CONTEXT:-262144}" --max-tokens "${CONTEXT:-262144}" --parallel "${PARALLEL:-8}" --kv-dtype "${KV:-int8}" \
         "${vision[@]}" "${guard[@]}" "${budget[@]}" ${EXTRA:-}
-    # Clef starts second: it is ready 17 s before Qwen either way, and Qwen's start is the one a switch waits for
+    # the decision model starts second: it is ready 17 s before Qwen either way, and Qwen's start is the one a switch waits for
     if [ "${GUARD:-1}" != 0 ] && [ "$clef_first" != 1 ]; then
-        serve clef-serve -- "$clef" --host 127.0.0.1 --port "$CLEF_PORT" --name "$guard_name" --context 16384
-        wait_ready clef-serve "$CLEF_PORT" || failed clef-serve
+        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        wait_ready guard-serve "$GUARD_PORT" || failed guard-serve
     fi
     wait_ready tensorfold-serve "$PORT" || failed tensorfold-serve
     d1
@@ -323,9 +327,9 @@ lfm2() {
     d1
 }
 
-# Tencent's Hy4-flash from Avifenesh's NVFP4 pack: one stream, no Clef or d1 beside it (88.5 GiB of weights). Its
-# template thinks unless told no_think: the app maps enable_thinking false to no_think. Tencent's sampling defaults
-# (generation_config.json: temperature 0.9, top_p 1.0).
+# Tencent's Hy4-flash from Avifenesh's NVFP4 pack: one stream, no decision model or d1 beside it (88.5 GiB of
+# weights). Its template thinks unless told no_think: the app maps enable_thinking false to no_think. Tencent's
+# sampling defaults (generation_config.json: temperature 0.9, top_p 1.0).
 hy4() {
     local model="${HY4_MODEL:-$MODELS/Hy4-flash-NVFP4}"
     [ -e "$model/config.json" ] || die "no checkpoint at $model (run ./prepare.sh hy4-flash)"
@@ -362,7 +366,7 @@ hy4() {
 # Upstream TensorFold's native server, not this checkout's Python engine: TrueScore 94.1 and planning 62.6, thinking
 # off, ready in 44 s with 40 GiB available after load (2026-10-18). It runs the checkpoint's own FP8/NVFP4 math
 # (--precision checkpoint, the Blackwell default), whose replies differ from --precision full's (KL 0.0077 nats).
-# No Clef: it guards Qwen. d1 fits beside it: 7.3 GiB of the 40.
+# No thinking guard: it guards Qwen. d1 fits beside it: 7.3 GiB of the 40.
 super() {
     local model="${SUPER_MODEL:-$MODELS/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4}"
     NATIVE="${NATIVE:-$MODELS/tensorfold-1.2.2-linux-aarch64}"
@@ -442,7 +446,8 @@ status() {
         up "$n" || continue
         any=1
         [ "$n" = tensorfold-build ] && { echo "tensorfold-build: installing this checkout into an image"; continue; }
-        local port=$PORT; [ "$n" = clef-serve ] && port=$CLEF_PORT; [ "$n" = d1-serve ] && port=$D1_PORT
+        local port=$PORT
+        case $n in guard-serve|clef-serve) port=$GUARD_PORT ;; d1-serve) port=$D1_PORT ;; esac
         curl -sf -m 3 "http://127.0.0.1:$port/v1/models" >/dev/null 2>&1 && echo "$n: ready on 127.0.0.1:$port" || echo "$n: loading"
     done
     [ "$any" = 1 ] || echo "nothing is running"
