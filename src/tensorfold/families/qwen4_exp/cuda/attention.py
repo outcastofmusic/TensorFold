@@ -157,6 +157,9 @@ class AttnScratch:
         self.nk = torch.zeros((rows,), dtype=torch.int32, device=device)
         self.sparse = torch.zeros((rows,), dtype=torch.int32, device=device)
         self.scores = torch.zeros((rows, self.nb), dtype=torch.float32, device=device) if self.qsa else None
+        # the fused select's group maxima (TENSORFOLD_QSA_FUSED_TOPK): prompt scratches long enough to reach it
+        grouped = self.qsa and qsa.group_bytes(rows, self.nb, fast) > 0
+        self.groups = torch.zeros((rows, qsa.groups(self.nb)), dtype=torch.int32, device=device) if grouped else None
 
 
 def attention(q: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor, pos0: torch.Tensor, scratch: AttnScratch,
@@ -312,61 +315,149 @@ def _select_tiles(SC, POS0, IDS, NKR, SPR, NB, RATIO: tl.constexpr, TOP: tl.cons
         tl.store(NKR + r, end)
         tl.store(SPR + r, 0)
     else:
-        row = SC + r.to(tl.int64) * NB
-        digits = tl.arange(0, 256)
-        cut = tl.zeros((), dtype=tl.uint64)
-        need = tl.full((), TOP, dtype=tl.int32)       # the cut's rank among the keys sharing its leading bytes
-        for p in tl.static_range(4):
-            shift = 24 - 8 * p
-            hist = tl.zeros((256,), dtype=tl.int32)
-            for t0 in range(0, complete, TB):
-                b = t0 + tl.arange(0, TB)
-                ok = b < complete
-                k64 = _block_keys(row, b, ok)
-                if p > 0:
-                    ok = ok & ((k64 >> (shift + 8)) == (cut >> (shift + 8)))
-                hist += tl.histogram(((k64 >> shift) & 0xFF).to(tl.int32), 256, mask=ok)
-            atleast = tl.sum(hist, axis=0) - tl.cumsum(hist, axis=0) + hist    # keys with this byte or a larger one
-            d = tl.max(tl.where(atleast >= need, digits, -1), axis=0)
-            need = need - tl.sum(tl.where(digits > d, hist, 0), axis=0)
-            cut = cut | (d.to(tl.uint64) << shift)
-        # every key above the cut, then the first ``need`` keys equal to it (lower block ids first), in block order
-        seen = tl.zeros((), dtype=tl.int32)
-        placed = tl.zeros((), dtype=tl.int32)
-        t0 = tl.zeros((), dtype=tl.int32)
-        stop = complete
-        while t0 < stop:
+        _tiles_row(SC + r.to(tl.int64) * NB, IDS, NKR, SPR, r, end, complete, RATIO, TOP, IDW, TB)
+
+
+@triton.jit
+def _tiles_row(row, IDS, NKR, SPR, r, end, complete, RATIO: tl.constexpr, TOP: tl.constexpr, IDW: tl.constexpr,
+               TB: tl.constexpr):
+    """``_select_tiles``' list for sparse row r, whose scores start at ``row``."""
+
+    digits = tl.arange(0, 256)
+    cut = tl.zeros((), dtype=tl.uint64)
+    need = tl.full((), TOP, dtype=tl.int32)       # the cut's rank among the keys sharing its leading bytes
+    for p in tl.static_range(4):
+        shift = 24 - 8 * p
+        hist = tl.zeros((256,), dtype=tl.int32)
+        for t0 in range(0, complete, TB):
             b = t0 + tl.arange(0, TB)
             ok = b < complete
             k64 = _block_keys(row, b, ok)
+            if p > 0:
+                ok = ok & ((k64 >> (shift + 8)) == (cut >> (shift + 8)))
+            hist += tl.histogram(((k64 >> shift) & 0xFF).to(tl.int32), 256, mask=ok)
+        atleast = tl.sum(hist, axis=0) - tl.cumsum(hist, axis=0) + hist    # keys with this byte or a larger one
+        d = tl.max(tl.where(atleast >= need, digits, -1), axis=0)
+        need = need - tl.sum(tl.where(digits > d, hist, 0), axis=0)
+        cut = cut | (d.to(tl.uint64) << shift)
+    # every key above the cut, then the first ``need`` keys equal to it (lower block ids first), in block order
+    seen = tl.zeros((), dtype=tl.int32)
+    placed = tl.zeros((), dtype=tl.int32)
+    t0 = tl.zeros((), dtype=tl.int32)
+    stop = complete
+    while t0 < stop:
+        b = t0 + tl.arange(0, TB)
+        ok = b < complete
+        k64 = _block_keys(row, b, ok)
+        above = ok & (k64 > cut)
+        equal = ok & (k64 == cut)
+        rank = seen + tl.cumsum(equal.to(tl.int32), axis=0)
+        chosen = above | (equal & (rank <= need))
+        place = placed + tl.cumsum(chosen.to(tl.int32), axis=0) - 1
+        for k in tl.static_range(RATIO):
+            tl.store(IDS + r * IDW + place * RATIO + k, b * RATIO + k, mask=chosen)
+        seen += tl.sum(equal.to(tl.int32), axis=0)
+        placed += tl.sum(chosen.to(tl.int32), axis=0)
+        t0 += TB
+        stop = tl.where(placed >= TOP, 0, stop)        # all TOP placed: no later tile holds a chosen block
+    t = tl.arange(0, RATIO)
+    tail = RATIO * complete + t
+    tl.store(IDS + r * IDW + TOP * RATIO + t, tail, mask=tail < end)
+    tl.store(NKR + r, TOP * RATIO + end - RATIO * complete)
+    tl.store(SPR + r, 1)
+
+
+@triton.jit
+def _kth_key(k64, ok, K: tl.constexpr):
+    """The largest t with at least K of the ``ok`` keys >= t: ``_select``'s 33 halvings over [0, 2^32)."""
+
+    lo = tl.zeros((), dtype=tl.uint64)
+    hi = tl.full((), 0xFFFFFFFF, dtype=tl.uint64)
+    for _ in range(33):
+        mid = (lo + hi + 1) // 2
+        take = tl.sum(tl.where(ok & (k64 >= mid), 1, 0), axis=0) >= K
+        lo = tl.where(take, mid, lo)
+        hi = tl.where(take, hi, mid - 1)
+    return lo
+
+
+@triton.jit
+def _select_fused(SC, GM, POS0, IDS, NKR, SPR, NB, NG, RATIO: tl.constexpr, TOP: tl.constexpr, IDW: tl.constexpr,
+                  GBLOCK: tl.constexpr, CAPG: tl.constexpr, GROUP: tl.constexpr, TB: tl.constexpr):
+    """``_select``'s lists from the group maxima qsa_scores.cu leaves in GM, in two stages.
+
+    Stage one cuts the row's groups: cutG is the TOP-th largest group maximum. TOP groups each hold a block with a
+    key of at least cutG, so the row's cut (its TOP-th largest block key) is at least cutG, and every chosen block
+    lies in a group whose maximum is at least cutG. Stage two lists those groups in order in the row's IDS words,
+    gathers their blocks (block order kept) and runs ``_select``'s cut and placement on them alone. Every key at or
+    above the row's cut is among them, so the same blocks are chosen and ties go to the same lower ids. A row with
+    more than CAPG such groups (scores tied across most of the row) runs ``_select_tiles``' list instead."""
+
+    r = tl.program_id(0)
+    end = tl.load(POS0) + r + 1
+    complete = end // RATIO
+    if complete <= TOP:
+        tl.store(NKR + r, end)
+        tl.store(SPR + r, 0)
+    else:
+        row = SC + r.to(tl.int64) * NB
+        ng = (complete + GROUP - 1) // GROUP
+        g = tl.arange(0, GBLOCK)
+        gok = g < ng
+        gk = tl.load(GM + r.to(tl.int64) * NG + g, mask=gok, other=0).to(tl.uint32, bitcast=True).to(tl.uint64)
+        cut_g = tl.zeros((), dtype=tl.uint64)
+        if ng > TOP:
+            cut_g = _kth_key(gk, gok, TOP)
+        cand = gok & (gk >= cut_g)
+        count = tl.sum(cand.to(tl.int32), axis=0)
+        if count <= CAPG:
+            slot = tl.cumsum(cand.to(tl.int32), axis=0) - 1
+            tl.store(IDS + r * IDW + slot, g, mask=cand)          # the row's own words hold the group list a moment
+            tl.debug_barrier()
+            c = tl.arange(0, CAPG * GROUP)
+            gi = c // GROUP
+            have = gi < count
+            first = tl.load(IDS + r * IDW + gi, mask=have, other=0)
+            b = first * GROUP + c % GROUP
+            ok = have & (b < complete)
+            k64 = _block_keys(row, b, ok)
+            tl.debug_barrier()                                    # every group read before the list overwrites them
+            cut = _kth_key(k64, ok, TOP)
             above = ok & (k64 > cut)
             equal = ok & (k64 == cut)
-            rank = seen + tl.cumsum(equal.to(tl.int32), axis=0)
+            need = TOP - tl.sum(above.to(tl.int32), axis=0)
+            rank = tl.cumsum(equal.to(tl.int32), axis=0)
             chosen = above | (equal & (rank <= need))
-            place = placed + tl.cumsum(chosen.to(tl.int32), axis=0) - 1
+            place = tl.cumsum(chosen.to(tl.int32), axis=0) - 1
             for k in tl.static_range(RATIO):
                 tl.store(IDS + r * IDW + place * RATIO + k, b * RATIO + k, mask=chosen)
-            seen += tl.sum(equal.to(tl.int32), axis=0)
-            placed += tl.sum(chosen.to(tl.int32), axis=0)
-            t0 += TB
-            stop = tl.where(placed >= TOP, 0, stop)        # all TOP placed: no later tile holds a chosen block
-        t = tl.arange(0, RATIO)
-        tail = RATIO * complete + t
-        tl.store(IDS + r * IDW + TOP * RATIO + t, tail, mask=tail < end)
-        tl.store(NKR + r, TOP * RATIO + end - RATIO * complete)
-        tl.store(SPR + r, 1)
+            t = tl.arange(0, RATIO)
+            tail = RATIO * complete + t
+            tl.store(IDS + r * IDW + TOP * RATIO + t, tail, mask=tail < end)
+            tl.store(NKR + r, TOP * RATIO + end - RATIO * complete)
+            tl.store(SPR + r, 1)
+        else:
+            _tiles_row(row, IDS, NKR, SPR, r, end, complete, RATIO, TOP, IDW, TB)
 
 
 def _launch_select(scratch: AttnScratch, pos0: torch.Tensor, rows: int, blocks: int) -> None:
-    """List each row's blocks from ``scratch.scores``: ``_select`` while ``blocks`` fit its registers, ``_select_tiles`` (the same lists) past them, or from ``qsa.TILES_FROM`` blocks on a fast scratch."""
+    """List each row's blocks from ``scratch.scores``: ``_select`` while ``blocks`` fit its registers, ``_select_tiles`` (the same lists) past them, or from ``qsa.TILES_FROM`` blocks on a fast scratch; ``_select_fused`` (the same lists again) from ``qsa.FUSED_FROM`` blocks on a scratch holding group maxima."""
 
     top = scratch.budget // scratch.ratio
     width = triton.next_power_of_2(blocks)
+    tb, warps = (4096, 8) if rows >= 64 else (8192, 16)      # a prompt's row blocks, a decode window
+    if qsa.fused(blocks, scratch.fast, getattr(scratch, "groups", None) is not None):
+        if scratch.idw < qsa.CAP_GROUPS:
+            raise ValueError(f"the fused select keeps {qsa.CAP_GROUPS} groups in a row's {scratch.idw} list words")
+        _select_fused[(rows,)](scratch.scores, scratch.groups, pos0, scratch.ids, scratch.nk, scratch.sparse,
+                               scratch.nb, scratch.groups.stride(0), RATIO=scratch.ratio, TOP=top, IDW=scratch.idw,
+                               GBLOCK=triton.next_power_of_2(qsa.groups(blocks)), CAPG=qsa.CAP_GROUPS,
+                               GROUP=qsa.GROUP, TB=tb, num_warps=16)
+        return
     if not qsa.tiled(blocks, width, scratch.fast, SELECT_REGS):
         _select[(rows,)](scratch.scores, pos0, scratch.ids, scratch.nk, scratch.sparse, scratch.nb,
                          RATIO=scratch.ratio, TOP=top, IDW=scratch.idw, BLOCK=width, num_warps=16)
         return
-    tb, warps = (4096, 8) if rows >= 64 else (8192, 16)      # a prompt's row blocks, a decode window
     _select_tiles[(rows,)](scratch.scores, pos0, scratch.ids, scratch.nk, scratch.sparse, scratch.nb,
                            RATIO=scratch.ratio, TOP=top, IDW=scratch.idw, TB=tb, num_warps=warps)
 
@@ -401,7 +492,9 @@ def qsa_rows(iq: torch.Tensor, pooled: torch.Tensor, pos0: torch.Tensor, scratch
     ratio, top = scratch.ratio, scratch.budget // scratch.ratio
     bb = 64
     blocks = scratch.nb if context is None else min(scratch.nb, max(1, triton.cdiv(context, ratio)))
-    if scratch.fast:
+    if qsa.fused(blocks, scratch.fast, getattr(scratch, "groups", None) is not None):
+        qsa.scores_groups(iq, pooled, pos0, scratch.scores, scratch.groups, rows, blocks, ratio, top)
+    elif scratch.fast:
         qsa.scores(iq, pooled, pos0, scratch.scores, rows, blocks, ratio, top)
     else:
         _scores[(rows, triton.cdiv(blocks, bb))](iq, pooled, pos0, scratch.scores, scratch.nb, HI=iq.shape[1],

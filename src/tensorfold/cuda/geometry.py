@@ -204,6 +204,8 @@ def gdn_geometry(t: dict, world: int, reserve: int, *, indexed: bool = False, mt
     count = attention + int(mtp)
     budget = int(t.get("indexer_budget", 2048))
     row = kv_bytes(hd, kv_bits)
+    from tensorfold.families.qwen4_exp.cuda.qsa import group_bytes    # the fused select's group maxima, when on
+
     def bytes_at(capacity: int) -> int:
         if indexed:
             # Separate K/V arrays in both the main state and the lazy serial-reference twin.
@@ -213,7 +215,7 @@ def gdn_geometry(t: dict, world: int, reserve: int, *, indexed: bool = False, mt
             chunks = (min(capacity, budget + ratio - 1) + 511) // 512
             blocks = (capacity + ratio - 1) // ratio
             scratch = (2 if mtp else 1) * rows * (h * (hd + 2) * chunks + blocks) * 4
-            scratch += PREFILL_ATT_ROWS * (h * (hd + 2) * chunks + blocks) * 4
+            scratch += PREFILL_ATT_ROWS * (h * (hd + 2) * chunks + blocks) * 4 + group_bytes(PREFILL_ATT_ROWS, blocks)
         else:
             # Bound two retained prefixes, current KV state and a growth copy; speculative rows use separate workspace.
             rounded = 1 << (max(1024, capacity - reserve) - 1).bit_length()
@@ -428,6 +430,8 @@ def indexed_stream_geometry(t: dict, streams: int, each: int, keep: int, *, mtp:
     fixed += (1 + mtp) * (linear * rows * width * 2 + 32 * max(rows, 4) * 2560 * 4) + 16 * max(64, rows) * extent * 4
     fixed += prefill_rows * _indexed_prefill_row(t, world, h, hk, hd, nv, dv, width, slots, moe)
     count, row = attention + int(mtp), kv_bytes(hd, kv_bits)
+    from tensorfold.families.qwen4_exp.cuda.qsa import group_bytes    # the fused select's group maxima, when on
+
     def caches(rows: int) -> int:
         return count * (2 * rows * hk * row + (rows + (rows + ratio - 1) // ratio) * index_dim * 2)
 
@@ -436,7 +440,7 @@ def indexed_stream_geometry(t: dict, streams: int, each: int, keep: int, *, mtp:
         cache = caches(capacity) + (streams - 1) * caches(min(first, capacity))
         chunks = (min(capacity, budget + ratio - 1) + 511) // 512
         scratch = ((1 + mtp) * rows + PREFILL_ATT_ROWS) * (h * (hd + 2) * chunks + blocks + budget + ratio) * 4
-        return fixed + cache + scratch
+        return fixed + cache + scratch + group_bytes(PREFILL_ATT_ROWS, blocks)
     return Geometry(bytes_at, each)
 
 

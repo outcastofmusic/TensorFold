@@ -15,6 +15,10 @@
 //   store         div.full.f32 total / 0x413504F3 (sqrt 128 as Triton folds it)
 // Each step below is the same PTX instruction on the same operands, so each score is the same fp32 word. Rows with
 // TOP or fewer complete blocks and blocks past a row's complete ones are not stored, as in `_scores`.
+//
+// With a group array (TENSORFOLD_QSA_FUSED_TOPK, qsa.fused_from) the kernel also stores, for every 8 blocks of a sparse
+// row, the largest of `_select`'s keys of the scores it stores. `attention._select_fused` cuts on those maxima first,
+// so it reads a row's scores only in the groups that can hold a chosen block. The scores' words do not change.
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -30,6 +34,7 @@ constexpr int TR = 2, TB = 4;     // rows and blocks a thread
 constexpr int RT = 16 * TR;       // rows a CTA
 constexpr int BT = 16 * TB;       // blocks a CTA (`_scores`' BB)
 constexpr int THREADS = 256;
+constexpr int GROUP = 8;          // blocks a group maximum covers (qsa.GROUP)
 
 // a key row's 16 chunks of 8 dims stored at chunk ^ (row & 15): 16 rows' same chunk land in 16 different banks
 __device__ __forceinline__ int kslot(int b, int c) { return b * DI + ((c ^ (b & 15)) * 8); }
@@ -64,6 +69,12 @@ __device__ __forceinline__ float div_sqrt_di(float a) {
     return d;
 }
 
+// ``attention._select``'s order-preserving key of a score: larger keys for larger scores, NaN above +inf
+__device__ __forceinline__ uint32_t order_key(float v) {
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
 struct F8 {
     float v[8];
 };
@@ -91,10 +102,11 @@ __device__ __forceinline__ float lane(const F8& k, const F8& q) {
     return p;
 }
 
-// IQ [rows, HI, DI] bf16, POOLED [blocks, DI] bf16, POS0 the first row's position, SC [rows, NB] fp32
+// IQ [rows, HI, DI] bf16, POOLED [blocks, DI] bf16, POS0 the first row's position, SC [rows, NB] fp32; GM [rows, NG]
+// (or null): a sparse row's largest key over each GROUP blocks, its blocks past the row's complete ones as key 0
 __global__ void __launch_bounds__(THREADS)
 qsa_scores_kernel(const uint16_t* __restrict__ IQ, const uint16_t* __restrict__ POOLED, const int* __restrict__ POS0,
-                  float* __restrict__ SC, int NB, int rows, int ratio, int top) {
+                  float* __restrict__ SC, int NB, int rows, int ratio, int top, uint32_t* __restrict__ GM, int NG) {
     __shared__ __align__(16) uint16_t ks[BT * DI];
     __shared__ __align__(16) uint16_t qs[RT * HI * DI];
     const int tid = threadIdx.x;
@@ -168,13 +180,19 @@ qsa_scores_kernel(const uint16_t* __restrict__ IQ, const uint16_t* __restrict__ 
 #pragma unroll
     for (int ir = 0; ir < TR; ++ir) {
         const int r = r0 + tr * TR + ir;
-        if (r >= rows) continue;
         const int complete = (pos0 + r + 1) / ratio;
-        if (complete <= top) continue;
+        const bool sparse = r < rows && complete > top;
 #pragma unroll
         for (int jb = 0; jb < TB; ++jb) {
             const int bk = j0 + tb + 16 * jb;
-            if (bk < complete) SC[(size_t)r * NB + bk] = div_sqrt_di(total[ir][jb]);
+            const float v = div_sqrt_di(total[ir][jb]);
+            if (sparse && bk < complete) SC[(size_t)r * NB + bk] = v;
+            if (GM == nullptr) continue;
+            // lanes tb and tb ^ 1, 2, 4 hold one row's 8 consecutive blocks (tid = 16 tr + tb, j0 a multiple of 64)
+            uint32_t key = sparse && bk < complete ? order_key(v) : 0u;
+#pragma unroll
+            for (int o = 1; o < GROUP; o <<= 1) key = max(key, __shfl_xor_sync(0xffffffffu, key, o));
+            if (sparse && (tb & (GROUP - 1)) == 0 && bk < complete) GM[(size_t)r * NG + bk / GROUP] = key;
         }
     }
 }
@@ -182,11 +200,13 @@ qsa_scores_kernel(const uint16_t* __restrict__ IQ, const uint16_t* __restrict__ 
 }  // namespace
 
 void qsa_scores_cuda(const at::Tensor& iq, const at::Tensor& pooled, const at::Tensor& pos0, at::Tensor& scores,
-                     int64_t rows, int64_t blocks, int64_t ratio, int64_t top) {
+                     int64_t rows, int64_t blocks, int64_t ratio, int64_t top, at::Tensor* groups) {
     if (rows <= 0 || blocks <= 0) return;
+    uint32_t* gm = groups == nullptr ? nullptr : reinterpret_cast<uint32_t*>(groups->data_ptr<int>());
+    const int ng = groups == nullptr ? 0 : (int)groups->stride(0);
     const dim3 grid((unsigned)((rows + RT - 1) / RT), (unsigned)((blocks + BT - 1) / BT));
     qsa_scores_kernel<<<grid, THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const uint16_t*>(iq.data_ptr()), reinterpret_cast<const uint16_t*>(pooled.data_ptr()),
-        pos0.data_ptr<int>(), scores.data_ptr<float>(), (int)scores.stride(0), (int)rows, (int)ratio, (int)top);
+        pos0.data_ptr<int>(), scores.data_ptr<float>(), (int)scores.stride(0), (int)rows, (int)ratio, (int)top, gm, ng);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
