@@ -59,6 +59,37 @@ def test_the_largest_window_fits_the_scan_grouping():
     assert not experts.scan_fits(512, 2 * exl3_mm.MOE_MOST_ROWS * slots)
 
 
+GRID_YZ = 65535         # CUDA's cap on a grid's y and z; x takes 2^31 - 1
+
+
+def test_rot_in_takes_the_mtp_heads_widest_prompt_call():
+    """12 Dec prefill window: at 16,384-row pieces Flash Next's MTP absorb runs fc_h on the piece's rows times its 4
+    streams, 65,536 rows. rot_in launched one block row a row on grid y, so every prompt of 32K+ died with "CUDA error:
+    invalid argument" (8K, one 8,192-row piece, gave 32,768 rows and passed). Rows belong on grid x."""
+
+    import re
+    from pathlib import Path
+
+    from tensorfold.cuda.exl3 import linear
+    from tensorfold.families.qwen4_exp.cuda import prompt_plan
+
+    assert prompt_plan.SCHEDULE_ROWS[1] * TEXT["hc_count"] > GRID_YZ
+    source = (Path(linear.__file__).parent / "linear.cu").read_text()
+    body = source[source.index("void exl3_rot_in_cuda("):]
+    body = body[:body.index("\n}\n")]
+    grid = re.search(r"dim3 grid\((.*?)\);", body, re.S).group(1)
+    depth, parts, part = 0, [], ""
+    for ch in grid:                                     # split on the top-level commas: x, y, z
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            parts.append(part)
+            part = ""
+        else:
+            part += ch
+    parts.append(part)
+    assert len(parts) == 1 or not any(re.search(r"\bM\b", p) for p in parts[1:]), grid
+
+
 @pytest.mark.parametrize("rows", [2048, 4096])
 def test_the_admission_and_the_scratch_take_the_prompt_rows(monkeypatch, rows):
     from tensorfold.cuda import geometry

@@ -116,7 +116,11 @@ __device__ __forceinline__ void prefetch_l2(const void* p) {
 
 __global__ void __launch_bounds__(128) rot_in_kernel(const void* __restrict__ x, int x_dtype,
                                                      const half* __restrict__ suh, half* __restrict__ xh, int K) {
-    const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), row = blockIdx.y, lane = threadIdx.x & 31;
+    // rows ride grid x with the row's K blocks: grid y caps at 65,535 rows, and Flash Next's MTP fc_h passes a
+    // 16,384-row piece's 4 streams, 65,536 rows
+    const int per_row = (K / 128 + 3) / 4;
+    const int row = blockIdx.x / per_row, lane = threadIdx.x & 31;
+    const int blk = (blockIdx.x % per_row) * 4 + (threadIdx.x >> 5);
     tf_exl3_pdl::grid_wait();
     tf_exl3_pdl::grid_launch();                     // the linear after it may load its first weights meanwhile
     if (blk * 128 >= K) return;
@@ -336,7 +340,7 @@ int dtype_of(const at::Tensor& t) {
 
 void exl3_rot_in_cuda(const at::Tensor& x, const at::Tensor& suh, at::Tensor& xh, bool pdl) {
     const int M = (int)x.size(0), K = (int)x.size(1);
-    dim3 grid((unsigned)((K / 128 + 3) / 4), (unsigned)M);
+    dim3 grid((unsigned)(M * ((K / 128 + 3) / 4)));
     tf_exl3_pdl::launch(rot_in_kernel, grid, dim3(128), 0, at::cuda::getCurrentCUDAStream(),
                         tf_exl3_pdl::enabled(pdl), static_cast<const void*>(x.data_ptr()), dtype_of(x),
                         reinterpret_cast<const half*>(suh.data_ptr()), reinterpret_cast<half*>(xh.data_ptr()), K);

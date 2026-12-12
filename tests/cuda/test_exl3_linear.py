@@ -156,3 +156,23 @@ def test_split_k_without_bias_agrees_with_zero_bias_and_preserves_rows(codebook,
         assert torch.equal(expected.view(torch.int32), got_bias.view(torch.int32))
         alone = torch.cat([plain(row[None], out_dtype=torch.float32) for row in x[:rows]])
         assert torch.equal(out.view(torch.int32), alone.view(torch.int32))
+
+
+@pytest.mark.parametrize("kt", [160, 24])            # K 2,560 (Flash Next's fc_h, 5 blocks a row) and 384 (one)
+def test_the_prompt_matmul_takes_more_rows_than_a_grid_y_holds(kt: int):
+    """12 Dec: rot_in held a row a block row on grid y (at most 65,535), and Flash Next's MTP fc_h at 16,384-row
+    pieces passes 65,536 rows ("CUDA error: invalid argument"). 65,537 rows: every row's bits as a 17-row call's."""
+
+    from tensorfold.cuda.exl3 import prefill
+
+    trellis, suh, svh = _tensors("mul1", 3, kt=kt)
+    layer = linear.Exl3Linear.from_tensors(trellis, suh, svh, "mul1")
+    rows = 65537
+    x = torch.randn((rows, layer.k), device="cuda", generator=torch.Generator(device="cuda").manual_seed(kt))
+    x = x.to(torch.bfloat16)
+    out = torch.empty((rows, layer.n), dtype=torch.bfloat16, device="cuda")
+    prefill.matmul(layer, x, out, prefill.Workspace())
+    for at in (0, 32768, 65535 - 8, rows - 17):
+        part = torch.empty((17, layer.n), dtype=torch.bfloat16, device="cuda")
+        prefill.matmul(layer, x[at:at + 17], part, prefill.Workspace())
+        assert torch.equal(out[at:at + 17], part), f"rows {at}..{at + 16}"
