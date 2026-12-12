@@ -273,8 +273,8 @@ those 80 prefilled replies did. `ignore_eos` turns the close off.
 
 A CUDA server started with `--thinking-guard URL` asks a decision model whether the thinking is enough, after
 each paragraph of thinking (text followed by a blank line). The question goes to `URL/systemone`, for example a
-TensorFold serving Cloudflare's Clef, as one `noul` question about the user's last message and at most 10,000 tokens
-of the newest reasoning, older reasoning dropped in 2,500-token steps. A reply's checks share one `session` id, so a
+TensorFold serving KnowLine-4B or Cloudflare's Clef, as one `noul` question about the user's last message and at most
+10,000 tokens of the newest reasoning, older reasoning dropped in 2,500-token steps. A reply's checks share one `session` id, so a
 decision server that keeps prefills reads only the reasoning that is new since the last check, and the finished
 reply frees that session. Each check slows
 decoding while it runs on the same GPU, so a paragraph is checked only after at least `--thinking-guard-gap`

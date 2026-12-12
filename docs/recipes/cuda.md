@@ -219,7 +219,8 @@ caches. The CUDA CLI also does not apply `--alias`; use `--name` for the served 
 `--reasoning-effort` and `--thinking-budget` set the defaults a request's `chat_template_kwargs.enable_thinking`,
 `reasoning_effort` and `thinking_budget` override, as on the Mac.
 `--thinking-guard URL` (with `--thinking-guard-model`, default `clef`, `--thinking-guard-threshold`, default 0.8,
-and `--thinking-guard-gap`, default 128 tokens) lets a decision model close the think block once the thinking is enough; see the
+and `--thinking-guard-gap`, default 128 tokens) lets a decision model close the think block once the thinking is enough.
+The defaults fit Clef-Flash. `run.sh` serves KnowLine-4B and passes `knowline-4b-gen5.5` and 0.6. See the
 [API reference](../api.md) for how it checks and what each reply reports. It is served on CUDA only.
 
 ## Measuring

@@ -12,7 +12,7 @@
 #                                 LFM Open License v1.0: commercial use only below US$10M annual revenue
 #   ./prepare.sh knowline         PelaAI's KnowLine-4B (8.8 GB, Apache-2.0), the thinking guard run.sh starts: at 0.6
 #                                 it closed the same paragraphs as Clef-Flash, 334/336 against 313/336, in 13 GiB against 20-22
-#   ./prepare.sh clef-flash       Cloudflare's Clef-Flash (18 GB), the guard before KnowLine (CLEF_MODEL=$MODELS/clef-flash)
+#   ./prepare.sh clef-flash       Cloudflare's Clef-Flash (18 GB), the guard before KnowLine (GUARD_MODEL=$MODELS/clef-flash)
 #   ./prepare.sh lfm2-24b         Liquid's LFM2.5-24B-A2B in block FP8 (24.75 GB; LFM Open License v1.0: commercial
 #                                 use only under US$10M annual revenue)
 #   ./prepare.sh nemotron-3.5-super   Nemotron 3.5 Super VL 120B-A12B NVFP4 (75.1 GB) and upstream TensorFold's native
@@ -104,7 +104,7 @@ lfm2() {
 }
 
 # KnowLine-4B answers from label logits; run.sh serves it from a folder of links to the release plus
-# label_readout.json, which names the layout. It is run.sh's default CLEF_MODEL.
+# label_readout.json, which names the layout. It is run.sh's default GUARD_MODEL.
 knowline() {
     fetch "${KNOWLINE[@]}"
     local src="$MODELS/${KNOWLINE[2]}" view="$MODELS/${KNOWLINE[2]}-serve" f

@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 # a reply's checks share a decision session, so each one prefills only the new reasoning. Past MAX_REASONING_TOKENS
-# (Clef reads 16,384) a check drops the oldest reasoning in whole steps, so between two drops each state still
-# extends the last one and the session goes on resuming. Counted in tokens because bytes are no bound: digits are a
-# token each. With the request's 6,000 bytes the state fits Clef's window; a state Clef still cuts is a failed check.
+# (run.sh serves the decision model with a 16,384-token window) a check drops the oldest reasoning in whole steps, so
+# between two drops each state still extends the last one and the session goes on resuming. Counted in tokens because
+# bytes are no bound: digits are a token each. With the request's 6,000 bytes the state fits that window; a state the
+# decision model still cuts is a failed check.
 MAX_REASONING_TOKENS = 10000
 DROP_TOKENS = 2500
 LEFT_OUT = "[earlier reasoning left out]\n"

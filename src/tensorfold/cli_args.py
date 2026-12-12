@@ -75,11 +75,12 @@ def build_parser(handlers: dict[str, Callable[[argparse.Namespace], int]]) -> ar
                                  "(0: --max-tokens). A model that reasons in its answer when thinking is off ends "
                                  "there with finish_reason length")
     generation.add_argument("--thinking-guard", metavar="URL", default=None,
-                            help="CUDA: a decision server's /v1 base (such as a TensorFold serving Clef). After each "
-                                 "paragraph of thinking its /systemone is asked whether the thinking is enough; a yes "
-                                 "closes the think block at the next paragraph end")
+                            help="CUDA: a decision server's /v1 base (such as a TensorFold serving KnowLine-4B or "
+                                 "Clef). After each paragraph of thinking its /systemone is asked whether the thinking "
+                                 "is enough; a yes closes the think block at the next paragraph end")
     generation.add_argument("--thinking-guard-model", default="clef",
-                            help="the model --thinking-guard asks (default: clef)")
+                            help="the model --thinking-guard asks (default: clef, Clef-Flash's served name; "
+                                 "run.sh passes the decision model's folder name)")
     generation.add_argument("--thinking-guard-threshold", type=float, default=0.8,
                             help="the probability of yes that closes the think block (default: 0.8)")
     generation.add_argument("--thinking-guard-gap", type=int, default=128,

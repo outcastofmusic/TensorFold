@@ -37,7 +37,7 @@ def test_the_serving_folder_links_the_release_and_names_its_layout(tmp_path):
 
 def test_run_sh_guards_with_the_folder_prepare_builds_for_qwen():
     run_sh = (ROOT / "run.sh").read_text()
-    default = re.search(r'clef="\$\{CLEF_MODEL:-\$MODELS/([^}"]+)\}"', run_sh).group(1)
+    default = re.search(r'guard_dir="\$\{GUARD_MODEL:-\$MODELS/([^}"]+)\}"', run_sh).group(1)
     folder = re.search(r"^KNOWLINE=\(\S+ \S+ (\S+)\)$", TEXT, flags=re.MULTILINE).group(1)
     assert default == f"{folder}-serve"
     qwen = re.search(r"^qwen\(\) {.*?^}$", TEXT, flags=re.DOTALL | re.MULTILINE).group(0)
