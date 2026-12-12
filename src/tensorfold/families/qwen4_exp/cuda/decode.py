@@ -161,8 +161,11 @@ class Engine:
     """Weights, one sequence's state, buffers for decode windows (main model and MTP head) and for prompt chunks."""
 
     def __init__(self, w: Weights, *, capacity: int = 4096, max_rows: int = 8, prefill_rows: int = PREFILL_ROWS,
-                 graphs: bool = False, kv_dtype: str = "bf16", graph_rows: int | None = None) -> None:
-        """``graph_rows``: the widest window graphs capture (default ``max_rows``); wider ones run eagerly."""
+                 graphs: bool = False, kv_dtype: str = "bf16", graph_rows: int | None = None,
+                 taps: tuple[int, ...] = ()) -> None:
+        """``graph_rows``: the widest window graphs capture (default ``max_rows``); wider ones run eagerly. ``taps``:
+        the layers whose attention read-out a DFlash2 drafter reads (``dflash2.Drafter.tapped``), kept by every
+        decode window and prompt chunk in ``buf.taps`` and ``pbuf.taps``."""
         self.w = w
         self.capacity = capacity
         self.rows, self.prefill_rows = max_rows, prefill_rows
@@ -170,6 +173,11 @@ class Engine:
         self.buf = Buffers(w, max_rows, capacity, moe_prefill=True)       # the experts' arithmetic MultiDecoder's use
         self.mbuf = Buffers(w, max_rows, capacity) if w.mtp is not None else None
         self.pbuf = Buffers(w, prefill_rows, capacity, prefill=True)
+        if taps:                                                          # before any graph capture
+            from .dflash2 import set_taps
+
+            set_taps(self.buf, tuple(taps), w.cfg.hidden)
+            set_taps(self.pbuf, tuple(taps), w.cfg.hidden)
         self.st = State(w, capacity, max_rows, kv_dtype)
         self.graphs = None
         if graphs:
@@ -406,14 +414,18 @@ def prefill_chunk(e: Engine, prompt: Sequence[int], start: int, *, mtp: bool = T
 @torch.no_grad()
 def prefill(e: Engine, prompt: Sequence[int], sampling: Sampling | None, *, mtp: bool = True,
             resume: dict | None = None, constraint=None, probabilities=None, keep_at: int | None = None,
-            stops: Sequence[int] = (), keep=None, vision=None, marks: int = 1) -> int:
+            stops: Sequence[int] = (), keep=None, vision=None, marks: int = 1, drafter=None) -> int:
     """Commit the prompt in chunks and sample the first token (``resume`` equals a fresh run); ``e.kept`` resumes prompt[:keep_at].
 
-    A chunk keeps up to ``marks`` of the states at ``stops`` and ``keep_at`` (chunk_plan)."""
+    A chunk keeps up to ``marks`` of the states at ``stops`` and ``keep_at`` (chunk_plan). ``drafter`` (DFlash2, the
+    engine's buffers tapped): its context starts afresh and takes the taps of the prompt rows this call commits, the
+    last window's of them; a resumed prompt's drafter sees only the rows after the kept state."""
 
     if vision is not None and (resume is not None or keep_at is not None or stops or keep is not None):
         raise ValueError("an image prompt prefills from its start and keeps no token-only snapshot")
     start, last = prefill_begin(e, prompt, mtp=mtp, resume=resume), None
+    if drafter is not None:
+        drafter.rebuild(e.pbuf.taps[:0])
     if vision is not None:
         image_rows.attach(e.st, vision, len(prompt))
     if keep_at is not None and not start <= keep_at <= len(prompt):
@@ -422,6 +434,9 @@ def prefill(e: Engine, prompt: Sequence[int], sampling: Sampling | None, *, mtp:
     points = {p for p in stops if start < p < len(prompt)} | ({keep_at} if keep_at is not None else set())
     for start, end, here in chunk_plan(start, len(prompt), e.prefill_rows, points, marks):
         last, kept = prefill_chunk(e, prompt, start, mtp=mtp, points=here, end=end)
+        lo = max(start, len(prompt) - drafter.window) if drafter is not None else end
+        if lo < end:
+            drafter.add_taps(e.pbuf.taps[lo - start:end - start])
         for point, k in kept.items():
             if point == keep_at:
                 saved = k
@@ -522,13 +537,16 @@ def serial_decode(e: Engine, pending: int, count: int, sampling: Sampling | None
 def mtp_decode(e: Engine, pending: int, count: int, sampling: Sampling | None, *, depth: int = DEPTH,
                confidence: float = CONFIDENCE, stop_eos: bool = False, on_tokens=None, constraint=None,
                probabilities=None, copies=None, spec=None,
-               keep_end: bool = False) -> DecodeResult:  # copies: a CopyIndex over the prompt and pending
+               keep_end: bool = False, drafter=None) -> DecodeResult:  # copies: a CopyIndex over the prompt and pending
     """Verify pending and drafted tokens from the prefill state, commit rows before the first mismatched draft, and call ``on_tokens(new)`` with kept tokens after pending, stopping on True.
 
     ``spec`` (staircut.py's ``Speculation``, or None for the fixed confidence cut): each round's chain depth and
     whether it drafts at all, priced by this loop's own clock. ``keep_end``: the result's ``end`` resumes a prompt
     that extends the committed reply, as a kept prompt state does (the MTP head one row behind, the last row's
-    stream as its tail); its bits are the decode's, which a prefill of the same tokens does not reproduce."""
+    stream as its tail); its bits are the decode's, which a prefill of the same tokens does not reproduce.
+
+    ``drafter`` (DFlash2, after ``prefill`` with it): rounds without a copy draft its block's chain in place of the
+    MTP chain; it takes each round's kept taps, and the MTP cache still absorbs the kept rows."""
 
     trace = {"probs": [], "steps": 1, "ms": 0.0, "kind": "mtp"}     # what wrote the next round's drafts
 
@@ -543,6 +561,13 @@ def mtp_decode(e: Engine, pending: int, count: int, sampling: Sampling | None, *
             if spec is not None:
                 trace.update(probs=[], steps=1, ms=(time.perf_counter() - t) * 1e3)
             return copied
+        if drafter is not None:
+            absorb(e, streams, next_tokens)
+            trace["kind"] = "dflash2"
+            drafts = drafter.draft(next_tokens[-1], left, sampling, st.pos + 1)
+            if spec is not None:                         # priced as a copy's rounds are: no chain probabilities
+                trace.update(probs=[], steps=1, ms=(time.perf_counter() - t) * 1e3)
+            return drafts
         n = min(depth, left)
         if spec is None:
             return draft(e, streams, next_tokens, st.pos + 1, n, sampling, confidence)
@@ -582,6 +607,8 @@ def mtp_decode(e: Engine, pending: int, count: int, sampling: Sampling | None, *
             n = min(keep, count - len(out))
             capture(logits[:n], sampled[:n], list(range(st.pos + 1, st.pos + 1 + n)), probabilities)
         commit(w, st, b, R, keep)
+        if drafter is not None:
+            drafter.add_taps(b.taps[:keep])
         if spec is not None:                 # the sample's read-back synchronised: the clock covers the verify
             ms = (time.perf_counter() - t0) * 1e3
             if R == 1:

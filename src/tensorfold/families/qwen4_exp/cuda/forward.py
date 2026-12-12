@@ -397,9 +397,17 @@ def _writeback(h: torch.Tensor, b: Buffers, R: int, c, pending) -> None:
         glue.hc_writeback(h[:R], h[:R], b.pss[:R], c.streams, mode, branch=a, inject=inj[:R])
 
 
+def _tap(b: Buffers, i: int) -> torch.Tensor | None:
+    """Layer ``i``'s DFlash2 tap rows in ``b.taps`` (``dflash2.set_taps``), or None when no tap reads it."""
+
+    k = getattr(b, "tap_at", {}).get(i)
+    return None if k is None else b.taps[:, k * b.tap_width:(k + 1) * b.tap_width]
+
+
 def _pre_moe(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int, pending, *, mtp: bool = False,
-             context: int | None = None, cuts: Sequence[Cut] = ()) -> None:
-    """A decoder layer up to its experts' input b.mixed[:R]: the n-gram branch, the mixer and both hyper-connections."""
+             context: int | None = None, cuts: Sequence[Cut] = (), tap: torch.Tensor | None = None) -> None:
+    """A decoder layer up to its experts' input b.mixed[:R]: the n-gram branch, the mixer and both hyper-connections.
+    ``tap``: rows that keep the attention read-out entering the layer (a DFlash2 tap of the layer before)."""
 
     c = w.cfg
     h = b.h
@@ -416,6 +424,8 @@ def _pre_moe(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int,
             hc_block(layer.attn_hc, b, R, c.eps, c.streams, c.low, 2, inj[:R], b.inj_a, h, y=a, wts=wts)
         else:
             hc_block(layer.attn_hc, b, R, c.eps, c.streams, c.low, mode, inj[:R], b.inj_a, h, branch=a)
+    if tap is not None:
+        tap[:R].copy_(b.mixed[:R])
     if layer.linear:
         mode, branch = gdn_block(layer, w, segs, b, R, cuts)
     else:
@@ -424,10 +434,11 @@ def _pre_moe(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int,
 
 
 def layer_forward(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int, pending, *,
-                  mtp: bool = False, context: int | None = None, cuts: Sequence[Cut] = ()):
+                  mtp: bool = False, context: int | None = None, cuts: Sequence[Cut] = (),
+                  tap: torch.Tensor | None = None):
     """One decoder layer on b.h[:R]; ``pending`` = the previous MoE's (mode, branch, weights, inject) or None. Returns the new pending write-back."""
 
-    _pre_moe(layer, w, segs, b, R, pending, mtp=mtp, context=context, cuts=cuts)
+    _pre_moe(layer, w, segs, b, R, pending, mtp=mtp, context=context, cuts=cuts, tap=tap)
     moe_mode, a, wts = moe_block(layer, w, b, R)
     return (moe_mode, a, wts, b.inj_m)
 
@@ -535,8 +546,8 @@ def compute(w: Weights, segs: Sequence[Seg], b: Buffers, *, logits: bool = True,
         target, source = features
         b.h.index_copy_(0, target, source.to(b.h.dtype).repeat(1, c.streams))
     pending = None
-    for layer in w.layers:
-        pending = layer_forward(layer, w, segs, b, R, pending, context=context, cuts=cuts)
+    for i, layer in enumerate(w.layers):
+        pending = layer_forward(layer, w, segs, b, R, pending, context=context, cuts=cuts, tap=_tap(b, i))
     return finish(w, w.mixer, b, R, pending, logits=logits, ends=ends)
 
 
@@ -559,9 +570,9 @@ def compute_mixed(w: Weights, dsegs: Sequence[Seg], db: Buffers, psegs: Sequence
     _embed(w, pb.ids[:Rp], c.streams, pb.h[:Rp])
     image_rows.embed(psegs, pb, c.streams)
     dp = pp = None
-    for layer in w.layers:
-        _pre_moe(layer, w, dsegs, db, Rd, dp)
-        _pre_moe(layer, w, psegs, pb, Rp, pp, cuts=cuts)
+    for i, layer in enumerate(w.layers):
+        _pre_moe(layer, w, dsegs, db, Rd, dp, tap=_tap(db, i))
+        _pre_moe(layer, w, psegs, pb, Rp, pp, cuts=cuts, tap=_tap(pb, i))
         pb.mixed[Rp:Rp + Rd].copy_(db.mixed[:Rd])
         mode, y, wts = moe_block(layer, w, pb, Rp + Rd)
         dp, pp = (mode, y[Rp:], wts[Rp:], db.inj_m), (mode, y[:Rp], wts[:Rp], pb.inj_m)

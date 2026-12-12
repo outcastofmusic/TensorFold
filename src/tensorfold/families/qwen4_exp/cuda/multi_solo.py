@@ -119,6 +119,8 @@ class Alone:
             capture(logits, [tokens[r] for r in path[1:]] + [end],
                     [st.pos + 1 + r for r in path], s.probabilities, rows=path)
         commit(self.w, st, e.buf, R, len(path))
+        if s.sid in getattr(self, "rings", {}):
+            self.rings[s.sid].append(e.buf.taps[:len(path)])
         if self.spec is not None:            # alone on the GPU: the round's clock prices its rows
             ms = (time.perf_counter() - t0) * 1e3
             probs, steps, draft_ms, _ = self.traces.pop(s.sid, ([], 1, 0.0, True))
@@ -156,6 +158,9 @@ class Alone:
                 absorb(e, e.buf.streams[:len(path)], rows[:len(path)])
                 s.drafts, s.drafter = copied, "copy"
                 probs, steps = [], 1
+            elif getattr(self, "drafter", None) is not None and self.spec is None:
+                absorb(e, e.buf.streams[:len(path)], rows[:len(path)])     # the MTP cache keeps every row
+                self._dflash(s, rows[len(path) - 1], s.count - len(s.out) - len(path))
             elif self.spec is None:
                 s.drafts = draft(e, e.buf.streams[:len(path)], rows[:len(path)], st.pos + 1, room, s.sampling,
                                  self.confidence)

@@ -261,7 +261,7 @@ def test_serial_engine_decodes_an_image_state_eagerly_and_keeps_no_snapshot(monk
     kept = ([1], {'state': 'old'})
     fe.cache = [kept]
     stats = fe._decode([1, 2, 3], 1, None, lambda new: True, kept, vision=SimpleNamespace(rows=(1,)))
-    assert seen == {'constraint': None, 'probabilities': None, 'vision': seen['vision']}
+    assert seen == {'constraint': None, 'probabilities': None, 'vision': seen['vision'], 'drafter': None}
     assert fe.cache == [] and stats['cached'] == 0            # from the start, nothing kept, nothing resumed
     seen.clear()
     fe.cache = [kept]

@@ -231,6 +231,9 @@ class PromptPasses:
                 st.set_mtp_len(st.mtp_len + len(nxt))
         for (s, a, n), (st, a0, _) in zip(pieces, segs):
             commit(self.w, st, self.pbuf, n, n, at=a0)
+            ring = getattr(self, "rings", {}).get(s.sid)
+            if ring is not None:                         # its DFlash2 taps (multi.MultiDecoder.drafter)
+                ring.append(self.pbuf.taps[a0:a0 + n])
         for s in {s.sid: s for s, *_ in points}.values():
             self.fills[s.sid][3] = []
         for s, mtp_len, tail, snap in points:            # a point that ends its piece: the state as committed

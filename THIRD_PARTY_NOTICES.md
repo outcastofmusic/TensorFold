@@ -87,7 +87,13 @@ Flash Next's optional int8 and int4 KV caches (`families/qwen4_exp/cuda/kvcache.
 The MTP layer TensorFold drafts with comes from that checkpoint's last shard (MIT), converted by
 `families/deepseek_v4/convert.py`.
 
-TensorFold ships no model weights. The `z-lab/Qwen3.8-27B-DFlash2` model card states Apache-2.0.
+`tests/fixtures/qwen4_exp/dflash2_config.json` is the unmodified `config.json` of RadixArk's Qwen4-35B-A3B
+DFlash2 drafter, Apache License 2.0. Qwen4's DFlash2 taps (`families/qwen4_exp/cuda/dflash2.py`) read the layer
+outputs that upstream [TensorFold](https://github.com/ashhart/TensorFold)'s Zig `qwen4/dflash2` reads: tap id L is
+the hyper-connection read-out entering layer L + 1. No upstream code is included.
+
+TensorFold ships no model weights. The `z-lab/Qwen3.8-27B-DFlash2` model card states Apache-2.0, and so do RadixArk's
+Qwen4-35B-A3B DFlash2 model card and LICENSE file.
 The optional `incoai/GLM-5.3-Flash-DFlash2` model card states CC BY-NC-ND 4.0, for non-commercial use
 without derivatives. Each checkpoint keeps its own license.
 

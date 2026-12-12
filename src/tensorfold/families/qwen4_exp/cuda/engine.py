@@ -97,7 +97,7 @@ class FlashNextEngine:
                  context_explicit: bool | None = None, tp: int = 1, rank: int = 0, master: str = "", port: int = 29551,
                  prefetch: bool = True, graphs: bool = True, streams: int = 1, ple_on_ssd: bool = False,
                  kv_dtype: str = "bf16", share: float = 0.0, vision: bool = False, vision_urls: bool = False,
-                 copy_drafts: bool | None = None) -> None:
+                 copy_drafts: bool | None = None, drafter: str | Path | None = None) -> None:
         import torch
 
         from .copy_drafts import enabled as copy_enabled, most_rows
@@ -270,6 +270,18 @@ class FlashNextEngine:
 
             # TENSORFOLD_STAIRCUT / TENSORFOLD_PLAIN_GATE: each round's chain depth by tokens a ms (off: the 0.7 cut)
             self.spec = Speculation.from_env(confidence=self.confidence, depth=self.depth, world=tp)
+            self.drafter = None
+            if drafter:                                       # --drafter: DFlash2 blocks (dflash2.py)
+                if self.depth < 1:
+                    raise ValueError("--drafter: DFlash2 drafts beside the MTP head, which absorbs every row and drafts "
+                                     "shared rounds; drop --no-drafts and --mtp-drafts 0")
+                if self.spec is not None:
+                    raise ValueError("--drafter: TENSORFOLD_STAIRCUT and TENSORFOLD_PLAIN_GATE price MTP chains; "
+                                     "unset them to draft with DFlash2")
+                from .dflash2 import Drafter
+
+                self.drafter = Drafter(drafter, w, capacity=self.max_len)
+                self.drafter.warm(graphs)                     # before the scheduler's thread starts: captures
             from tensorfold.server.metrics import drafters_enabled
 
             self.count_drafters = drafters_enabled()          # TENSORFOLD_DRAFTER_METRICS: copy and MTP apart
@@ -286,12 +298,14 @@ class FlashNextEngine:
                                           kv_dtype=self.kv_dtype, share=share, vision=self.vision,
                                           prefill_rows=self.prefill_rows, workspace_bytes=prompt_workspace, graphs=lone,
                                           spec=self.spec, count_drafters=self.count_drafters,
-                                          end_anchor=self.end_anchor, copy_rows=self.copy_rows)
+                                          end_anchor=self.end_anchor, copy_rows=self.copy_rows,
+                                          drafter=self.drafter)
                 self.scheduler = Scheduler(self.multi, max_streams=streams)
             else:
                 self.e = Engine(w, capacity=self.max_len, max_rows=max(8, self.copy_rows), graphs=graphs,
-                                graph_rows=max(8, self.depth + 1),
-                                kv_dtype=self.kv_dtype, prefill_rows=self.prefill_rows)
+                                graph_rows=max(8, self.depth + 1, self.drafter.depth + 1 if self.drafter else 0),
+                                kv_dtype=self.kv_dtype, prefill_rows=self.prefill_rows,
+                                taps=self.drafter.tapped if self.drafter is not None else ())
         except BaseException:
             wait(reads)
             raise
@@ -317,7 +331,8 @@ class FlashNextEngine:
                 pinned += getattr(table, "pinned_bytes", lock_bytes(table) if got else 0)
             locked = all(locks.values())
         read_s = time.perf_counter() - started
-        captured = self.e.graphs.warm(self.depth + 1) if self.e is not None and self.e.graphs is not None else 0
+        captured = (self.e.graphs.warm(max(self.depth, self.drafter.depth if self.drafter else 0) + 1)
+                    if self.e is not None and self.e.graphs is not None else 0)
         started = time.perf_counter()
         if self.concurrent:
             self.multi.warm()
@@ -371,6 +386,11 @@ class FlashNextEngine:
                        f"a chain stops before a later draft under {self.confidence:.0%}")
                     + (", plain rounds where drafting loses" if self.spec.gate is not None else "")
                     + (f" (verify ms by rows at warm-up: {prior})" if prior else ""))
+        if getattr(self, "drafter", None) is not None:
+            d = self.drafter
+            rule += (f"; DFlash2 block drafts in their place for a stream drafting alone ({d.depth} at most, a chain "
+                     f"stops before a draft once its selector product is under {d.confidence:.0%}; taps after layers "
+                     f"{', '.join(str(i - 1) for i in d.tapped)}; {d.nbytes() / 2**30:.2f} GiB)")
         if self.copy_drafts:
             rule += (f", or up to {self.copy_rows - 1} copy drafts where the reply repeats earlier text"
                      + (f" (from {self.depth}, doubling while copies land whole)"
@@ -660,10 +680,12 @@ class FlashNextEngine:
             self._remember(list(prompt[:p]), {"state": snap, "tail": tail})
         if vision is not None:
             # image prompts prefill eagerly with no kept snapshot: the captured graphs know no image positions
-            first = prefill(self.e, prompt, sampling, constraint=constraint, probabilities=probabilities, vision=vision)
+            first = prefill(self.e, prompt, sampling, constraint=constraint, probabilities=probabilities, vision=vision,
+                            drafter=getattr(self, "drafter", None))
         else:
             first = prefill(self.e, prompt, sampling, resume=hit[1] if hit else None, constraint=constraint,
-                            probabilities=probabilities, keep_at=end, stops=stops, keep=keep)
+                            probabilities=probabilities, keep_at=end, stops=stops, keep=keep,
+                            drafter=getattr(self, "drafter", None))
             # the state one token before the prompt's end, so the same prompt or a next turn resumes from it
             self._remember(list(prompt[:end]), self.e.kept)
         torch.cuda.synchronize()
@@ -679,7 +701,8 @@ class FlashNextEngine:
             res = mtp_decode(self.e, first, max_tokens, sampling, depth=self.depth, confidence=self.confidence,
                              stop_eos=stop_eos, on_tokens=on_tokens, constraint=constraint, probabilities=probabilities,
                              copies=copies, spec=getattr(self, "spec", None),
-                             keep_end=getattr(self, "end_anchor", False) and vision is None)
+                             keep_end=getattr(self, "end_anchor", False) and vision is None,
+                             drafter=getattr(self, "drafter", None))
             if getattr(res, "end", None) is not None:     # the reply's end: a next turn that sends it back resumes
                 self._remember(list(prompt) + list(res.committed), res.end)
             stats.update(drafted=res.drafted, accepted=res.accepted, min_rows=min(res.widths, default=0))
