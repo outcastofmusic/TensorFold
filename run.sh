@@ -34,8 +34,9 @@
 # Qwen FP4-Local: Qwen's settings, VISION=0 by default (the image tower run.sh converts belongs to the EXL3 pack)
 # Qwen 27B: CONTEXT=262144 (KV 64 KiB a token)  PARALLEL=8 (1: one stream)  THINK_BUDGET=8000 (0: none); no Clef, no disk states
 # Hy4:   CONTEXT=65536  THINK_BUDGET=8000  HY4_DRAFT_HEAD=nvfp4  HY4_ADAPTIVE=1  HY4_FLOOR=0.15  HY4_KEYED=1  HY4_DEPTH=5
-#        HY4_COPY=qwen (glm: GLM's copy rule)  HY4_TRUNK= (a folder under $MODELS: NVFP4 trunk from the BF16 release)
-#        HY4_TRUNK_ONLY= / HY4_TRUNK_SKIP= (regexes over projection names: which of the folder's take effect)
+#        HY4_COPY=qwen (glm: GLM's copy rule)  HY4_TRUNK=Hy4-flash-trunk-v2g (a folder under $MODELS: NVFP4 trunk
+#        from the BF16 release; empty: the pack's own)  HY4_TRUNK_ONLY= / HY4_TRUNK_SKIP=o_proj with the default trunk
+#        (regexes over projection names: which of the folder's take effect)
 #        HY4_DECODE_ROWS=32 (16: copy windows stop at 16 rows)
 # Bolt:  CONTEXT=131072 (a stream's KV is 8 KiB a token)  THINK_BUDGET=8000 (0: none); no disk states, one stream
 # LFM2:  CONTEXT=131072 (KV 20 KiB a token)  THINK_BUDGET=8000 (0: none); one stream, no drafts, no disk states.
@@ -335,12 +336,17 @@ hy4() {
     local drafts=(-e "TF_HY4_DRAFT_HEAD=${HY4_DRAFT_HEAD:-nvfp4}" -e "TF_HY4_DFLY_ADAPTIVE=${HY4_ADAPTIVE:-1}"
                   -e "TF_HY4_DFLY_FLOOR=${HY4_FLOOR:-0.15}" -e "TF_HY4_DFLY_KEYED=${HY4_KEYED:-1}"
                   -e "TF_HY4_DFLY_DEPTH=${HY4_DEPTH:-5}" -e "TF_HY4_COPY=${HY4_COPY:-qwen}")
-    # HY4_TRUNK: a folder under $MODELS of NVFP4 trunk projections (tools/hy4_trunk.py) that replace the pack's. Off:
-    # Hy4-flash-trunk-full decodes chat 27-29 tok/s against 20-22 and scores TrueScore 92.8 (+0.0 [-2.0, +2.4]), but
-    # its KL against BF16 is 0.065 against the pack's 0.022 (notes/tf-runs/hy4-opt2-1122)
-    [ -z "${HY4_TRUNK:-}" ] || drafts+=(-e "TF_HY4_TRUNK=$MODELS/$HY4_TRUNK")
+    # HY4_TRUNK: a folder under $MODELS of NVFP4 trunk projections (tools/hy4_trunk.py) that replace the pack's;
+    # HY4_TRUNK= (empty) serves the pack's own. Default v2g without o_proj: the only trunk that passed both gate.py
+    # checks against the pack in window W1 (assistant 62.0 [54.0, 69.9] vs 58.0, long_context +3.2), chat 21.5-22.2
+    # tok/s serial against 15.8-16.1; KL against BF16 0.087/0.047 against the pack's 0.044/0.021 (tf-runs/hy4-1211/w1).
+    # The o_proj skip goes with the default folder only: another HY4_TRUNK takes HY4_TRUNK_SKIP as given
+    local trunk=${HY4_TRUNK-Hy4-flash-trunk-v2g} skip=${HY4_TRUNK_SKIP-}
+    [ -n "${HY4_TRUNK+set}" ] || skip=${HY4_TRUNK_SKIP-o_proj}
+    [ -z "$trunk" ] || [ -d "$MODELS/$trunk" ] || die "no trunk at $MODELS/$trunk (HY4_TRUNK= serves the pack's own)"
+    [ -z "$trunk" ] || drafts+=(-e "TF_HY4_TRUNK=$MODELS/$trunk")
     [ -z "${HY4_TRUNK_ONLY:-}" ] || drafts+=(-e "TF_HY4_TRUNK_ONLY=$HY4_TRUNK_ONLY")
-    [ -z "${HY4_TRUNK_SKIP:-}" ] || drafts+=(-e "TF_HY4_TRUNK_SKIP=$HY4_TRUNK_SKIP")
+    [ -z "$skip" ] || drafts+=(-e "TF_HY4_TRUNK_SKIP=$skip")
     [ -z "${HY4_DECODE_ROWS:-}" ] || drafts+=(-e "TF_HY4_DECODE_ROWS=$HY4_DECODE_ROWS")
     IMAGE=$(image)
     stop_all
