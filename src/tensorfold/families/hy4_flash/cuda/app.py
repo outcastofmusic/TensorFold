@@ -149,11 +149,12 @@ def cache_bytes(c, max_len: int, prefill_rows: int, ring: bool = False) -> int:
     return per_token * max_len + rings * rows * 576 * 2 + chunk + c.vocab * 4 * 2
 
 
-def weight_bytes(model_dir: Path, trunk: str | None = None) -> int:
+def weight_bytes(model_dir: Path, trunk: str | None = None, exl3_experts: str | None = None) -> int:
     """The text model's bytes as loaded: every stored tensor but the vision tower, the drafter and Engram tables (their
     row scales stay on the host, 660 MB a table), plus the lane matmul's fp32 scale per (64 inputs, column) of each
     block-FP8 projection. A trunk folder (default ``TF_HY4_TRUNK``) swaps each projection it replaces for its own
-    tensors: v2g without o_proj replaces 6.7 GiB of the pack with 2.8 (89.7 GiB -> 85.8)."""
+    tensors: v2g without o_proj replaces 6.7 GiB of the pack with 2.8 (89.7 GiB -> 85.8). An EXL3 pack's experts
+    (default ``TF_HY4_EXL3_EXPERTS``) replace the checkpoint's: 77.8 GiB of NVFP4 experts by 60.5 at 3.5 bits."""
 
     from tensorfold.cuda.capacity import headers
     from tensorfold.cuda.geometry import size
@@ -165,11 +166,15 @@ def weight_bytes(model_dir: Path, trunk: str | None = None) -> int:
     mine = headers(trunk, files=files) if files else {}
     taken = trunk_filter()
     replaced = {n.rsplit(".", 1)[0] for n in mine if n.endswith(".weight") and taken(n.rsplit(".", 1)[0])}
+    x3 = os.environ.get("TF_HY4_EXL3_EXPERTS") or None if exl3_experts is None else exl3_experts or None
     total = 0
+    if x3:
+        files = sorted(f for f in Path(x3).glob("*.safetensors") if not f.name.startswith("engram."))
+        total += sum(size(info, name) for name, info in headers(x3, files=files).items() if ".mlp.experts." in name)
     for name, info in headers(model_dir).items():
         if name.startswith(("vit.", "model.dfly_layers.")) or name.endswith("multi_head_embedding.embedding.weight"):
             continue
-        if name.rsplit(".", 1)[0] in replaced:
+        if name.rsplit(".", 1)[0] in replaced or (x3 and ".mlp.experts." in name):
             continue
         total += size(info, name)
         if info["dtype"] == "F8_E4M3" and name.endswith(".weight") and len(info["shape"]) == 2:
@@ -317,7 +322,13 @@ class Hy4Engine:
         return totals + [float(self.e.engram_wait[0]), self.e.engram_wait[1]]
 
     def engram_delta(self, before: list[float]) -> dict[str, Any]:
-        rows, hits, read_s, calls, wait_s = (a - b for a, b in zip(self.engram_counters(), before))
+        """This request's Engram counters; with hot rows on, the totals since load go to the log as well."""
+
+        now = self.engram_counters()
+        if any(getattr(getattr(layer.engram, "table", None), "hot", None) is not None for layer in self.w.layers):
+            print(f"[tensorfold] engram totals: rows {int(now[0])} hits {int(now[1])} read_s {now[2]:.1f} "
+                  f"decode_calls {int(now[3])} decode_wait_s {now[4]:.1f}", flush=True)
+        rows, hits, read_s, calls, wait_s = (a - b for a, b in zip(now, before))
         return {"rows": int(rows), "hits": int(hits), "read_ms": round(read_s * 1e3, 1), "decode_calls": int(calls),
                 "decode_wait_ms": round(wait_s * 1e3, 1)}
 

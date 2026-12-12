@@ -32,6 +32,7 @@ from . import kernels as K
 from .weights import DECODE_ROWS, Attention, Dense, Engram, Indexer, Layer, MoE, Weights, gather_engram, pair
 
 PREFILL_ROWS = 2048
+EXL3_WINDOW = 512        # rows a launch of EXL3 experts takes (``_exl3_experts``)
 # Engram's norms are nn.RMSNorm without an epsilon, which torch computes with fp32's (1.19e-7) even on bf16 rows, as
 # Tencent's llama.cpp patch spells out. bf16's 2^-7 sat above the streams' mean square (0.002 at layer 1), shrank the
 # query norm, divided the gate logits by about 3 and put layer 1's streams 69% (mean) off transformers' (21 Nov)
@@ -126,6 +127,7 @@ class Engine:
         self._ahead_pool = ThreadPoolExecutor(1, thread_name_prefix="engram-ahead")
         self._ahead: tuple | None = None
         self.engram_wait = [0, 0.0]        # decode calls, and the seconds their Engram rows took to stage
+        self._x3 = None                    # the EXL3 experts' scratch, made at their first call
         self._pending: list | None = None      # a prompt chunk's table reads, each awaited before its layer
         # one graph a decode width, captured at its first use. Each keeps the normed rows and watched lists it writes,
         # which a drafter reads after it replays. A shared pool lets one width's temporaries sit in another's kept
@@ -454,9 +456,12 @@ class Engine:
                     out[r] += (act.float() @ down[e].float().t()).to(torch.bfloat16).float() * wts[r, k]
             return out.to(torch.bfloat16)
         from tensorfold.cuda import experts as grouped
+        from tensorfold.cuda.exl3 import experts as x3
         from tensorfold.cuda.nvfp4 import experts as nvx
 
         prompt = rows > DECODE_ROWS
+        if isinstance(m.experts, x3.Exl3RoutedExperts):
+            return K.combine(self._exl3_experts(m.experts, lat, idx, prompt).view(rows, c.top_k, c.latent), wts)
         plan = grouped.Plan(rows, c.top_k, c.experts, lat.device, prefill=prompt)
         tile = prompt and rows >= nvx.TILE_ROWS
         grouped.route(idx.to(torch.int32).contiguous(), plan, nvx.TILE_ITEM if tile else nvx.PREFILL_TILE)
@@ -465,6 +470,29 @@ class Engine:
         y = torch.empty((rows * c.top_k, c.latent), dtype=torch.float32, device=lat.device)
         nvx.down(act, m.experts, plan, y, rows, tile=tile)
         return K.combine(y.view(rows, c.top_k, c.latent), wts)
+
+    def _exl3_experts(self, ex, lat: torch.Tensor, idx: torch.Tensor, prompt: bool) -> torch.Tensor:
+        """EXL3 experts (``TF_HY4_EXL3_EXPERTS``): each row's top-k experts' outputs, fp32 [R * top_k, latent], in
+        windows of EXL3_WINDOW rows (a 2,048-row chunk's scratch would take 1.6 GB of split sums). The SwiGLU rounds
+        and clamps as ``_silu_mul`` does (ACT_BF16)."""
+
+        import math
+
+        from tensorfold.cuda.exl3 import experts as x3
+
+        c = self.c
+        rows = lat.shape[0]
+        if self._x3 is None:
+            self._x3 = x3.Scratch(ex, max(EXL3_WINDOW, DECODE_ROWS), c.top_k, device=lat.device)
+        y = torch.empty((rows * c.top_k, c.latent), dtype=torch.float32, device=lat.device)
+        pick = idx.to(torch.int32).contiguous()
+        lat = lat.contiguous()
+        step = self._x3.rows
+        for s in range(0, rows, step):
+            r = min(step, rows - s)
+            x3.routed(lat[s:s + r], pick[s:s + r], None, ex, self._x3, None, r, c.swiglu_limit or math.inf,
+                      act_mode=x3.ACT_BF16, prompt=prompt, y=y[s * c.top_k:(s + r) * c.top_k])
+        return y
 
     def _layers(self, ids: torch.Tensor, prompt: bool) -> torch.Tensor:
         """Every layer over the rows ``ids`` at positions pos..: the final-normed rows [R, D] bf16."""

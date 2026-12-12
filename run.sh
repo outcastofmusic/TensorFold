@@ -39,6 +39,7 @@
 #        (regexes over projection names: which of the folder's take effect)
 #        HY4_DECODE_ROWS=32 (16: copy windows stop at 16 rows)  HY4_RING= (1: sliding layers keep 2,560-row rings,
 #        8.4 GiB less at CONTEXT=262144)  HY4_ENGRAM_HOT_GIB= (GiB of hot Engram rows in memory; unset: none)
+#        HY4_EXL3_EXPERTS= (a folder under $MODELS: an EXL3 pack whose routed experts replace the NVFP4 ones)
 # Bolt:  CONTEXT=131072 (a stream's KV is 8 KiB a token)  THINK_BUDGET=8000 (0: none); no disk states, one stream
 # LFM2:  CONTEXT=131072 (KV 20 KiB a token)  THINK_BUDGET=8000 (0: none); one stream, no drafts, no disk states.
 #        LFM Open License v1.0: commercial use is licensed only under US$10M annual revenue
@@ -355,6 +356,10 @@ hy4() {
     [ -z "${HY4_DECODE_ROWS:-}" ] || drafts+=(-e "TF_HY4_DECODE_ROWS=$HY4_DECODE_ROWS")
     [ -z "${HY4_RING:-}" ] || drafts+=(-e "TF_HY4_SLIDING_RING=$HY4_RING")
     [ -z "${HY4_ENGRAM_HOT_GIB:-}" ] || drafts+=(-e "TF_HY4_ENGRAM_HOT_GIB=$HY4_ENGRAM_HOT_GIB")
+    if [ -n "${HY4_EXL3_EXPERTS:-}" ]; then
+        [ -e "$MODELS/$HY4_EXL3_EXPERTS/config.json" ] || die "no EXL3 pack at $MODELS/$HY4_EXL3_EXPERTS"
+        drafts+=(-e "TF_HY4_EXL3_EXPERTS=$MODELS/$HY4_EXL3_EXPERTS")
+    fi
     IMAGE=$(image)
     stop_all
     # 65,536 tokens: at 131,072 the 89.7 GiB of weights leave the prompt-state store no memory, so no turn reuses its

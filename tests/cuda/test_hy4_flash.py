@@ -753,3 +753,69 @@ def test_ring_and_hot_rows_keep_dfly_replies(goldens, temperature, tmp_path, mon
     got = draft_decode(e, prompt, prefill(e, prompt, s), 120, s, stop_eos=False, drafter=drafter)
     assert got.tokens == serial
     assert sum(t.stats["hits"] for t in tables) > 0
+
+
+@pytest.fixture(scope="module")
+def exl3_weights(tmp_path_factory):
+    from tensorfold.families.hy4_flash.cuda.weights import load
+    from tests.test_hy4_exl3_experts import write_exl3_experts
+
+    root = tmp_path_factory.mktemp("hy4x3")
+    pack = write_exl3_experts(root / "pack")
+    return load(tiny.write(root / "tiny"), "cuda", exl3_experts=str(pack)), pack
+
+
+@pytest.mark.parametrize("rows", [1, 6, 32, 600])
+def test_exl3_experts_match_their_dense_weights(exl3_weights, rows):
+    """The grouped EXL3 kernels on a layer's experts against the reference decode in fp32 with Hy4's SwiGLU roundings;
+    600 rows run in two windows."""
+
+    from safetensors import safe_open
+
+    from tensorfold.cuda.exl3 import format as fmt
+
+    w, pack = exl3_weights
+    e = _engine(w, max_len=1024, prefill_rows=1024)
+    layer, c = 3, w.config
+    g = torch.Generator("cuda").manual_seed(rows)
+    lat = (torch.randn(rows, c.latent, device="cuda", generator=g)).to(torch.bfloat16)
+    idx = torch.stack([torch.randperm(c.experts, device="cuda", generator=g)[:c.top_k] for _ in range(rows)])
+    wts = torch.rand(rows, c.top_k, device="cuda", generator=g)
+    got = e._experts(w.layers[layer].mlp, lat, idx, wts).float()
+    dense = {}
+    with safe_open(str(pack / "model-00001-of-00001.safetensors"), "np") as f:
+        for x in range(c.experts):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                n = f"model.layers.{layer}.mlp.experts.{x}.{proj}"
+                dense[x, proj] = torch.from_numpy(fmt.dequantize(f.get_tensor(n + ".trellis"), f.get_tensor(n + ".suh"),
+                                                                 f.get_tensor(n + ".svh"), 3.5, "mul1")).float().cuda()
+    want = torch.zeros(rows, c.latent, device="cuda")
+    for r in range(rows):
+        for k in range(c.top_k):
+            x = int(idx[r, k])
+            gg = (lat[r].float() @ dense[x, "gate_proj"]).to(torch.bfloat16)
+            uu = (lat[r].float() @ dense[x, "up_proj"]).to(torch.bfloat16)
+            if c.swiglu_limit:
+                gg, uu = gg.clamp(max=c.swiglu_limit), uu.clamp(-c.swiglu_limit, c.swiglu_limit)
+            act = (torch.nn.functional.silu(gg.float()).to(torch.bfloat16).float() * uu.float()).to(torch.bfloat16)
+            want[r] += (act.float() @ dense[x, "down_proj"]) * wts[r, k]
+    err = (got - want).abs().max() / want.abs().max()
+    assert err < 0.02, f"max error {err:.4f} of the largest output"
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_exl3_experts_drafted_equals_serial(exl3_weights, goldens, temperature):
+    """With EXL3 experts a verify window's rows are one-row steps' bits: drafted replies are serial's."""
+
+    from tensorfold.engine.exact_sampling import Sampling
+    from tensorfold.families.hy4_flash.cuda.model import draft_decode, prefill, serial_decode
+
+    w, _ = exl3_weights
+    prompt = goldens["long_ids"].tolist()[:20]
+    s = Sampling(seed=3, temperature=temperature)
+    e = _engine(w)
+    serial = serial_decode(e, prefill(e, prompt, s), 40, s, stop_eos=False).tokens
+    e = _engine(w, graphs=True)
+    got = draft_decode(e, prompt, prefill(e, prompt, s), 40, s, stop_eos=False, drafter=_Oracle(serial, len(prompt)),
+                       allow_copy=False)
+    assert got.tokens == serial
