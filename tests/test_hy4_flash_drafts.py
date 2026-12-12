@@ -294,3 +294,34 @@ def test_adaptive_drafted_equals_serial(weights, checkpoint, monkeypatch):
     drafter = DFly(checkpoint, e, device="cpu")
     got = draft_decode(e, PROMPT, prefill(e, PROMPT, s), 30, s, stop_eos=False, drafter=drafter)
     assert got.tokens == serial
+
+
+def test_rings_and_hot_rows_keep_the_replies(checkpoint, monkeypatch):
+    """Sliding rings (a 112-token sequence wraps the 48-row rings twice) and a hot-row cache: serial and DFly2-drafted
+    greedy replies are the plain engine's own, and repeated n-grams hit the cache. Drafted is compared with drafted:
+    on the CPU path a window's rows are not one-row steps' bits (``test_dfly_drafted_equals_serial``)."""
+
+    from tensorfold.engine.exact_sampling import Sampling
+    from tensorfold.families.hy4_flash.cuda import weights as W
+    from tensorfold.families.hy4_flash.cuda.dfly import DFly
+    from tensorfold.families.hy4_flash.cuda.model import Engine, draft_decode, prefill, serial_decode
+
+    s = Sampling(seed=5, temperature=0.0)
+    prompt = PROMPT * 2
+
+    def replies(weights, ring):
+        e = Engine(weights, max_len=128, prefill_rows=16, ring=ring)
+        serial = serial_decode(e, prefill(e, prompt, s), 72, s, stop_eos=False).tokens
+        e = Engine(weights, max_len=128, prefill_rows=16, ring=ring)
+        drafter = DFly(checkpoint, e, device="cpu")     # before the prompt: it names the layers the engine watches
+        got = draft_decode(e, prompt, prefill(e, prompt, s), 72, s, stop_eos=False, drafter=drafter)
+        assert e.wrap if ring else not e.wrap
+        return serial, got.tokens
+
+    want = replies(W.load(checkpoint, "cpu"), False)
+    monkeypatch.setattr(W, "HOT_GIB", 1 / 1024)
+    hot = W.load(checkpoint, "cpu")
+    tables = [layer.engram.table for layer in hot.layers if layer.engram is not None]
+    assert all(t.hot is not None for t in tables)
+    assert replies(hot, True) == want
+    assert sum(t.stats["hits"] for t in tables) > 0

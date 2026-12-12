@@ -37,7 +37,8 @@
 #        HY4_COPY=qwen (glm: GLM's copy rule)  HY4_TRUNK=Hy4-flash-trunk-v2g (a folder under $MODELS: NVFP4 trunk
 #        from the BF16 release; empty: the pack's own)  HY4_TRUNK_ONLY= / HY4_TRUNK_SKIP=o_proj with the default trunk
 #        (regexes over projection names: which of the folder's take effect)
-#        HY4_DECODE_ROWS=32 (16: copy windows stop at 16 rows)
+#        HY4_DECODE_ROWS=32 (16: copy windows stop at 16 rows)  HY4_RING= (1: sliding layers keep 2,560-row rings,
+#        8.4 GiB less at CONTEXT=262144)  HY4_ENGRAM_HOT_GIB= (GiB of hot Engram rows in memory; unset: none)
 # Bolt:  CONTEXT=131072 (a stream's KV is 8 KiB a token)  THINK_BUDGET=8000 (0: none); no disk states, one stream
 # LFM2:  CONTEXT=131072 (KV 20 KiB a token)  THINK_BUDGET=8000 (0: none); one stream, no drafts, no disk states.
 #        LFM Open License v1.0: commercial use is licensed only under US$10M annual revenue
@@ -352,6 +353,8 @@ hy4() {
     [ -z "${HY4_TRUNK_ONLY:-}" ] || drafts+=(-e "TF_HY4_TRUNK_ONLY=$HY4_TRUNK_ONLY")
     [ -z "$skip" ] || drafts+=(-e "TF_HY4_TRUNK_SKIP=$skip")
     [ -z "${HY4_DECODE_ROWS:-}" ] || drafts+=(-e "TF_HY4_DECODE_ROWS=$HY4_DECODE_ROWS")
+    [ -z "${HY4_RING:-}" ] || drafts+=(-e "TF_HY4_SLIDING_RING=$HY4_RING")
+    [ -z "${HY4_ENGRAM_HOT_GIB:-}" ] || drafts+=(-e "TF_HY4_ENGRAM_HOT_GIB=$HY4_ENGRAM_HOT_GIB")
     IMAGE=$(image)
     stop_all
     # 65,536 tokens: at 131,072 the 89.7 GiB of weights leave the prompt-state store no memory, so no turn reuses its

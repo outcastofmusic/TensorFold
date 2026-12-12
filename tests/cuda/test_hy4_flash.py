@@ -675,3 +675,81 @@ def test_attention_stages_keep_the_bits(monkeypatch):
             out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="cuda")
             outs.append(K.attention(qa, cache, lo, cnt, sel, tok, sinks, 0.07, out))
         assert torch.equal(outs[0], outs[1])
+
+
+@pytest.mark.parametrize("rows", [1, 6, 32, 2048])
+def test_ring_attention_keeps_the_bits(rows):
+    """``wrap``: a sliding layer's ring of 2,560 rows (position p at row p % 2,560) gives the full cache's bits, for
+    windows that straddle the ring's end."""
+
+    from tensorfold.families.hy4_flash.cuda import kernels as K
+
+    g = torch.Generator("cuda").manual_seed(rows)
+    wrap, heads, start = 2560, 64, 5000 - rows // 2
+    full = torch.randn(8192, 576, device="cuda", generator=g).to(torch.bfloat16)
+    ring = torch.zeros(wrap, 576, dtype=torch.bfloat16, device="cuda")
+    live = torch.arange(max(0, start - 511), start + rows, device="cuda")
+    ring[live % wrap] = full[live]
+    qa = (torch.randn(rows, heads, 576, device="cuda", generator=g) * 0.1).to(torch.bfloat16)
+    pos = torch.arange(start, start + rows, device="cuda", dtype=torch.int32)
+    lo = torch.clamp(pos - 511, min=0)
+    cnt, sel = pos - lo + 1, torch.zeros_like(pos)
+    tok = torch.zeros((rows, 1), dtype=torch.int32, device="cuda")
+    sinks = torch.randn(heads, device="cuda", generator=g)
+    outs = []
+    for cache, w in ((full, 0), (ring, wrap)):
+        out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="cuda")
+        outs.append(K.attention(qa, cache, lo, cnt, sel, tok, sinks, 0.07, out, None, w))
+    assert torch.equal(outs[0], outs[1])
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+def test_sliding_rings_give_the_full_cache_bits(weights, graphs):
+    """TF_HY4_SLIDING_RING on CUDA, eager and graphed: chunks, steps and draft windows over 120 tokens (the 48-row
+    rings wrap twice) give the full caches' logits to the bit."""
+
+    ids = np.random.default_rng(5).integers(3, 400, 120).tolist()
+    full = _engine(weights, graphs=graphs, max_len=128, prefill_rows=7)
+    ring = _engine(weights, graphs=graphs, max_len=128, prefill_rows=7, ring=True)
+    assert set(ring.wrap) == {2, 3, 4}
+
+    def both(tokens, prompt):
+        a, b = full.forward(tokens, prompt=prompt, every=True), ring.forward(tokens, prompt=prompt, every=True)
+        assert torch.equal(a, b), f"position {full.pos}"
+
+    for s in range(0, 70, 7):
+        both(ids[s:s + 7], True)
+    for t in ids[70:85]:
+        both([t], False)
+    both(ids[85:90], False)
+    full.rewind(3)
+    ring.rewind(3)
+    for t in ids[87:120]:
+        both([t], False)
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_ring_and_hot_rows_keep_dfly_replies(goldens, temperature, tmp_path, monkeypatch):
+    """Rings and a hot-row cache together, DFly2 drafting with copies, graphs on: the reply is the plain engine's
+    serial reply, token for token, and repeated n-grams hit the cache."""
+
+    from tensorfold.engine.exact_sampling import Sampling
+    from tensorfold.families.hy4_flash.cuda import weights as W
+    from tensorfold.families.hy4_flash.cuda.dfly import DFly
+    from tensorfold.families.hy4_flash.cuda.model import draft_decode, prefill, serial_decode
+
+    ckpt = tiny.write(tmp_path / "t")
+    prompt = goldens["long_ids"].tolist()[:20] * 3
+    s = Sampling(seed=7, temperature=temperature)
+    plain = _engine(W.load(ckpt, "cuda"), max_len=256, prefill_rows=16)
+    serial = serial_decode(plain, prefill(plain, prompt, s), 120, s, stop_eos=False).tokens
+    monkeypatch.setattr(W, "HOT_GIB", 1 / 1024)
+    hot = W.load(ckpt, "cuda")
+    tables = [layer.engram.table for layer in hot.layers if layer.engram is not None]
+    assert all(t.hot is not None for t in tables)
+    e = _engine(hot, graphs=True, max_len=256, prefill_rows=16, ring=True)
+    assert e.wrap
+    drafter = DFly(ckpt, e)                              # before the prompt: it names the layers the engine watches
+    got = draft_decode(e, prompt, prefill(e, prompt, s), 120, s, stop_eos=False, drafter=drafter)
+    assert got.tokens == serial
+    assert sum(t.stats["hits"] for t in tables) > 0

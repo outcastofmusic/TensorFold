@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from ..config import SPARSE, Config
-from ..engram import Hasher, RowReader
+from ..engram import HOT_GIB, Hasher, RowReader
 
 # calls of up to this many rows run the decode kernels, prompt chunks the prompt kernels. At 32 a copy window grows to
 # 32 rows, and every decode kernel keeps a row's bits at any width up to it: rewrite 76.6 -> 83.6 tok/s with replies
@@ -279,34 +279,43 @@ class _Reader:
         self.t.close()
 
 
+def trunk_files(folder: str | None) -> list[Path]:
+    """The trunk folder's safetensors files (``TF_HY4_TRUNK``), refused when it holds none."""
+
+    files = sorted(Path(folder).glob("*.safetensors")) if folder else []
+    if folder and not files:
+        raise ValueError(f"TF_HY4_TRUNK={folder}: no safetensors files there")
+    return files
+
+
+def trunk_filter(only: str | None = None, skip: str | None = None):
+    """Whether projection ``name`` takes the trunk folder's replacement.
+
+    TF_HY4_TRUNK_ONLY / TF_HY4_TRUNK_SKIP: regular expressions over projection names (``model.layers.7.
+    self_attn.o_proj``, ``lm_head``) that take a folder's replacement, or keep the checkpoint's: one class of a trunk
+    folder at a time (a sensitivity window), or a folder's layout less its sensitive tensors."""
+
+    import os
+    import re
+
+    only = os.environ.get("TF_HY4_TRUNK_ONLY") if only is None else only
+    skip = os.environ.get("TF_HY4_TRUNK_SKIP") if skip is None else skip
+    keep, drop = (re.compile(only) if only else None), (re.compile(skip) if skip else None)
+    return lambda name: ((keep is None or keep.search(name) is not None)
+                         and (drop is None or drop.search(name) is None))
+
+
 class _Trunk:
     """NVFP4 replacements for the checkpoint's projections (``tools/hy4_trunk.py`` writes them from the BF16 release):
     ``<name>.weight`` codes, ``.weight_scale`` e4m3 and ``.weight_scale_2`` fp32 by the checkpoint's own names."""
 
     def __init__(self, folder: str | None, device: str, only: str | None = None, skip: str | None = None) -> None:
-        import os
-        import re
-
         from tensorfold.cuda.direct_read import SafeTensors
 
         self.device = device
-        # TF_HY4_TRUNK_ONLY / TF_HY4_TRUNK_SKIP: regular expressions over projection names (``model.layers.7.
-        # self_attn.o_proj``, ``lm_head``) that take a folder's replacement, or keep the checkpoint's: one class of
-        # a trunk folder at a time (a sensitivity window), or a folder's layout less its sensitive tensors
-        only = os.environ.get("TF_HY4_TRUNK_ONLY") if only is None else only
-        skip = os.environ.get("TF_HY4_TRUNK_SKIP") if skip is None else skip
-        self.only = re.compile(only) if only else None
-        self.skip = re.compile(skip) if skip else None
-        files = sorted(Path(folder).glob("*.safetensors")) if folder else []
-        if folder and not files:
-            raise ValueError(f"TF_HY4_TRUNK={folder}: no safetensors files there")
+        self.taken = trunk_filter(only, skip)
+        files = trunk_files(folder)
         self.t = SafeTensors(files) if files else None
-
-    def taken(self, name: str) -> bool:
-        """Whether the filters let projection ``name`` take the folder's replacement."""
-
-        return ((self.only is None or self.only.search(name) is not None)
-                and (self.skip is None or self.skip.search(name) is None))
 
     def __contains__(self, name: str) -> bool:
         return self.t is not None and name + ".weight" in self.t and self.taken(name)
@@ -450,8 +459,9 @@ def _build(model_dir: Path, cfg: Config, r: _Reader, device: str, cuda: bool, co
             hasher = Hasher(lookup, cfg.engram_sizes[j], seed=cfg.engram_seed, layer_id=i + 1,
                             ngram=cfg.engram_ngram, heads=cfg.engram_heads, pad=cfg.pad)
             heads_n = len(cfg.engram_sizes[j])
+            hot = int(HOT_GIB * (1 << 30)) // len(cfg.engram_layers)
             eg = Engram(hasher=hasher, table=_table(model_dir, e + "multi_head_embedding.embedding", hasher.rows,
-                                                    cfg.engram_dim),
+                                                    cfg.engram_dim, hot),
                         head_norms=torch.stack([f32(e + f"lookup_per_head_norms.{h}.weight") for h in range(heads_n)]),
                         value=lin(e + "value_proj", bias=True),
                         keys=[lin(e + f"key_projs.{s}", bias=True) for s in range(cfg.hc)],
@@ -502,13 +512,13 @@ def _experts(r: _Reader, prefix: str, cfg: Config, cuda: bool):
     return nvx.make(gate, up, down, limit=cfg.swiglu_limit)
 
 
-def _table(model_dir: Path, name: str, rows: int, dim: int):
+def _table(model_dir: Path, name: str, rows: int, dim: int, hot_bytes: int = 0):
     """The Engram table named ``name`` read from its file, refused unless it holds the config's row count."""
 
     index = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
     if name + ".weight" not in index:
         raise ValueError(f"no Engram table {name} in model.safetensors.index.json")
-    return RowReader(model_dir / index[name + ".weight"], name, rows, dim)
+    return RowReader(model_dir / index[name + ".weight"], name, rows, dim, hot_bytes)
 
 
 def gather_engram(table, rows: np.ndarray, dim: int) -> torch.Tensor:
