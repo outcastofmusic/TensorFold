@@ -179,6 +179,10 @@ class FlashNextEngine:
                                                kept=KEEP_SERIAL + 1, prefill_rows=rows0)))
         if exl3:
             geometry = admission(geometry)
+        from .weight_types import served_text, weight_k
+
+        # TENSORFOLD_MOE_TOPK: the routed scratch the admission sizes holds the served experts a token
+        geometry = (lambda inner: lambda text: inner(served_text(text)))(geometry)
         from tensorfold.vision.qwen_cuda import capacity_geometry, weight_transform as vision_weights
 
         workspace = vision_workspace() if vision else 0
@@ -187,7 +191,7 @@ class FlashNextEngine:
                                    vision_weights(indexed_weights(tp, mtp, mapped_tables=not ple_on_ssd), vision, rank),
                                    rank=rank, world=tp,
                                    gather=gather, extra_files=extra_files(model_dir) if exl3 else ())
-        text = config(model_dir)
+        text = served_text(config(model_dir))
         self.prefill_rows, prompt_workspace = (chunk, 0) if exl3 or chunk else prompt_plan(
             self.capacity_plan, text, torch.cuda.get_device_capability(), world=tp, vision=vision,
             fp8=prompt_precision.fp8(), mtp=mtp, long_from=long_from)
@@ -229,6 +233,10 @@ class FlashNextEngine:
                 raise ValueError("this checkpoint has no MTP head, which Flash Next's CUDA engine drafts with: use one "
                                  "that has it, or --no-drafts for the serial reference (one token a round)")
             self.w = w
+            c = w.cfg
+            if (c.top_k, weight_k(c)) != (c.trained_top_k, c.trained_top_k):
+                print(f"[tensorfold] routed experts: {c.top_k} a token (checkpoint {c.trained_top_k}), weights over "
+                      f"the top {weight_k(c)}'s gate mass", flush=True)
             from tensorfold.cuda.markers import resume_points
 
             from .. import text_dir

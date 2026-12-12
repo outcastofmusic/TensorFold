@@ -12,6 +12,7 @@ from . import attention as attn_mod
 from . import gdn as gdn_mod
 from . import kvcache
 from . import qsa
+from .weight_types import weight_k
 from .weights import Weights
 
 
@@ -132,6 +133,7 @@ def _rows(t: torch.Tensor, rows: int, keep: int) -> torch.Tensor:
 class _MoECfg:
     def __init__(self, c) -> None:
         self.num_experts_per_tok = c.top_k
+        self.norm_k = weight_k(c)                 # the top experts whose gate mass the weights divide by
         self.num_experts = c.experts
         self.moe_intermediate_size = c.moe_width
         self.hidden_size = c.hidden

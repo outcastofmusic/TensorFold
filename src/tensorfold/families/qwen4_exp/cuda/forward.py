@@ -20,6 +20,7 @@ from . import attn_multi, bf16, gdn_io, gdn_multi, glue, hc_b16, nvfp4_moe, qmm
 from . import image_rows
 from .hc_check import fuser as _hc_fuser
 from .state import ATT_ROWS, CAND, Buffers, State, _MoECfg
+from .weight_types import weight_k
 from .weights import HC, LayerW, Weights
 
 
@@ -352,7 +353,7 @@ def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int) -> tuple:
     elif w.x3 is not None:                              # an EXL3 pack: each expert at its own width, one GPU
         return _exl3_moe(m, w, b, R)
     else:
-        buf = moe_mod.moe(b.mixed[:R], m.router, m.experts, b.moe, w.cfg.top_k, w.cfg.experts)
+        buf = moe_mod.moe(b.mixed[:R], m.router, m.experts, b.moe, w.cfg.top_k, w.cfg.experts, weight_k(w.cfg))
     if w.comm is None:
         return 2, buf.y[:R], buf.wts[:R]
     glue.moe_partial(buf.y[:R], buf.wts[:R], b.part_moe, R)
@@ -369,7 +370,7 @@ def _exl3_moe(m, w: Weights, b: Buffers, R: int) -> tuple:
 
     buf = b.moe
     moe_mod.router(b.mixed[:R], m.router, buf.logits[:R])
-    moe_mod.select_rows(buf.logits[:R], buf, w.cfg.top_k, w.cfg.experts)
+    moe_mod.select_rows(buf.logits[:R], buf, w.cfg.top_k, w.cfg.experts, weight_k(w.cfg))
     if not b.prefill and R <= MOE_WINDOW:
         y = routed(b.mixed[:R], buf.pick[:R], None, m.experts, w.x3.moe, None, R)
         return 2, y.view(R, buf.slots, -1), buf.wts[:R]
@@ -377,7 +378,7 @@ def _exl3_moe(m, w: Weights, b: Buffers, R: int) -> tuple:
     # and read 115 MB more a 1,024-row window and layer (served 8k prefill 1.040x, 19 Oct; TF_FLASHNEXT_MOE_DIRECT
     # turned it off until 25 Oct); fp32 buffers take a copy of the fp32 slots
     direct = buf.y.dtype == torch.bfloat16
-    window = moe_window()                    # a prompt chunk in one call
+    window = moe_window(buf.slots)           # a prompt chunk in one call
     for r0 in range(0, R, window):
         n = min(window, R - r0)
         into = buf.y[r0:r0 + n].view(n * buf.slots, -1) if direct else None
