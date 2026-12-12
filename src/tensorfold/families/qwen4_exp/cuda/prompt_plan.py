@@ -17,6 +17,9 @@ TAIL_ENV = "TENSORFOLD_PROMPT_TAIL"
 TAIL_ROWS = 512         # a last piece shorter than this splits the last two evenly (MiaAI-Lab's recipe 0013)
 TAIL_ALIGN = 16
 _even_tail = False      # the installed rule (use_tail)
+SCHEDULE_ENV = "TENSORFOLD_PIECE_SCHEDULE"
+SCHEDULE_ROWS = (256, 16384)    # a scheduled width's bounds, TENSORFOLD_PREFILL_ROWS's
+_schedule: tuple[tuple[int, int], ...] = ()     # the installed schedule (use_schedule): (width, from), widest first
 
 
 def long_piece_tokens() -> int:
@@ -31,6 +34,89 @@ def long_piece_tokens() -> int:
     if not value.isdecimal():
         raise ValueError(f"{LONG_PIECE_ENV}: a token count of 0 or more, not {value!r}")
     return int(value)
+
+
+def piece_schedule() -> tuple[tuple[int, int], ...]:
+    """TENSORFOLD_PIECE_SCHEDULE (unset or empty: none, the engine's own plan): idle prompt pieces by the rows left to
+    fill, as ``WIDTH@FROM`` pairs, widest first, ending in a bare width. "16384@32768,8192@16384,4096" takes 16,384-row
+    pieces while at least 32,768 rows remain, 8,192 while 16,384 remain, then 4,096. The widest sizes the prompt
+    buffers on an NVFP4 checkpoint and on an EXL3 pack alike, admitted with the window. Widths run 256 to 16,384
+    rows and fall strictly, as their thresholds do. Flux 1.3.3 serves Qwen4 with 16K chunks; Flash Next's 25 Oct sweep
+    found 8,192-row pieces 1.05-1.13x faster at 32k-131k. A row's bits do not depend on its piece. A malformed value
+    stops the start."""
+
+    value = os.environ.get(SCHEDULE_ENV, "").strip()
+    if not value:
+        return ()
+    return parse_schedule(value)
+
+
+def parse_schedule(value: str) -> tuple[tuple[int, int], ...]:
+    """``WIDTH@FROM,...,WIDTH`` -> ((width, from), ..., (width, 0)); anything else raises ValueError naming the rule."""
+
+    def bad(why: str) -> ValueError:
+        return ValueError(f"{SCHEDULE_ENV}: {why}, as in 16384@32768,8192@16384,4096; not {value!r}")
+
+    pairs = []
+    parts = [part.strip() for part in value.split(",")]
+    for i, part in enumerate(parts):
+        width, at, start = part.partition("@")
+        last = i == len(parts) - 1
+        if last == bool(at) or not width.isdecimal() or (at and not start.isdecimal()):
+            raise bad("WIDTH@FROM pairs ending in a bare WIDTH")
+        pairs.append((int(width), int(start) if at else 0))
+    low, high = SCHEDULE_ROWS
+    if any(not low <= w <= high for w, _ in pairs):
+        raise bad(f"widths of {low:,} to {high:,} rows")
+    if any(w1 >= w0 or f1 >= f0 for (w0, f0), (w1, f1) in zip(pairs, pairs[1:])):
+        raise bad("widths and thresholds that fall strictly")
+    return tuple(pairs)
+
+
+def use_schedule(schedule) -> tuple[tuple[int, int], ...]:
+    """Install ``schedule`` (``piece_schedule``'s pairs; empty: none) for ``piece_rows``; returns the previous one."""
+
+    global _schedule
+    previous, _schedule = _schedule, tuple(schedule)
+    return previous
+
+
+@contextmanager
+def scheduled(schedule):
+    """``use_schedule(schedule)`` for the block, then the previous schedule again."""
+
+    previous = use_schedule(schedule)
+    try:
+        yield
+    finally:
+        use_schedule(previous)
+
+
+def schedule_text(schedule) -> str:
+    """A schedule as the boot line names it: "16384 rows while 32768+ prompt rows remain, 8192 while ..., else 4096"."""
+
+    *wide, (last, _) = schedule
+    return ", ".join(f"{w} rows while {f}+ prompt rows remain" for w, f in wide) + (f", else {last}" if wide else
+                                                                                       f"{last} rows")
+
+
+GATHER_ENV = "TENSORFOLD_FILL_GATHER_MS"
+GATHER_MOST_MS = 100
+
+
+def fill_gather_s() -> float:
+    """TENSORFOLD_FILL_GATHER_MS (unset, empty or 0: off): with --parallel, an idle server holds a request this many
+    milliseconds (at most GATHER_MOST_MS) for others arriving with it, so a burst of short prompts fills in one prompt
+    pass instead of the first alone and the rest after it. Each lone request's first token comes that much later. A
+    pass already packs every prompt waiting when it starts (``PromptPasses._pieces``, up to ENDS ending prompts), so
+    this only closes the gap a burst's first arrival opens. Replies do not change. Anything else stops the start."""
+
+    value = os.environ.get(GATHER_ENV, "").strip()
+    if not value:
+        return 0.0
+    if not value.isdecimal() or int(value) > GATHER_MOST_MS:
+        raise ValueError(f"{GATHER_ENV}: 0 to {GATHER_MOST_MS} milliseconds, not {value!r}")
+    return int(value) / 1000
 
 
 def prompt_tail() -> bool:
@@ -95,27 +181,33 @@ def long_pieces(tokens: int):
 
 
 def piece_rows(rows: int, left: int) -> int:
-    """An idle piece's rows when ``left`` prompt rows remain to fill: the buffers' ``rows``, or PREFILL_ROWS while
-    fewer than the installed threshold remain, then evened by ``even_tail`` near the end while TENSORFOLD_PROMPT_TAIL
-    is installed. A row's bits do not depend on its piece, so neither switch changes them."""
+    """An idle piece's rows when ``left`` prompt rows remain to fill: the installed schedule's width for ``left``
+    (never past the buffers' ``rows``); else the buffers' ``rows``, or PREFILL_ROWS while fewer than the installed
+    threshold remain; then evened by ``even_tail`` near the end while TENSORFOLD_PROMPT_TAIL is installed. A row's bits
+    do not depend on its piece, so no switch changes them."""
 
-    width = rows if not _long_from or rows <= PREFILL_ROWS or left >= _long_from else PREFILL_ROWS
+    if _schedule:
+        width = min(rows, next(w for w, start in _schedule if left >= start))
+    else:
+        width = rows if not _long_from or rows <= PREFILL_ROWS or left >= _long_from else PREFILL_ROWS
     return even_tail(width, left) if _even_tail else width
 
 
 def warm_widths(rows: int) -> list[int]:
-    """The piece widths a warm-up prefills so no request compiles a prompt kernel: ``rows``, and PREFILL_ROWS too
-    while a threshold switches between them."""
+    """The piece widths a warm-up prefills so no request compiles a prompt kernel: each width the installed schedule
+    takes (``rows`` at most), else ``rows``, and PREFILL_ROWS too while a threshold switches between them."""
 
+    if _schedule:
+        return sorted({min(rows, w) for w, _ in _schedule}, reverse=True)
     return [rows, PREFILL_ROWS] if _long_from and rows > PREFILL_ROWS else [rows]
 
 
 @contextmanager
 def pieces_of(width: int, rows: int):
-    """Every idle piece ``width`` rows for the block (``rows``: the buffers'): a warm-up's fixed widths, its tail
-    left uneven so the warm prompt still runs one full piece."""
+    """Every idle piece ``width`` rows for the block (``rows``: the buffers', at least ``width``): a warm-up's fixed
+    widths, its tail left uneven so the warm prompt still runs one full piece."""
 
-    with long_pieces(0 if width == rows else 1 << 62), even_tails(False):   # no prompt reaches 2^62 rows
+    with scheduled(((width, 0),)), even_tails(False):
         yield
 
 
