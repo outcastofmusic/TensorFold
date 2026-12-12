@@ -175,3 +175,23 @@ def test_every_call_that_keeps_w4a16_gives_todays_bytes(layer, case):
     else:
         got = _moe(layer, x, prompt_only=False)
     assert torch.equal(old, got)
+
+
+@pytest.mark.parametrize("rows", [2048, 5000, 16384])
+def test_a_16384_row_piece_buffer_takes_the_path_as_serving_calls_it(layer, rows):
+    """The served call (forward.moe_block): the prompt buffers hold the widest piece, 16,384 rows, and a pass hands
+    the first ``rows`` of them. On 12 Dec every such call died in the plan, so the window's W4A4 arm never ran."""
+
+    x = _rows(rows, 3)
+    out = {}
+    for copy in (False, True):
+        buf = moe_mod.MoEBuffers(16384, CFG, DEV, prefill=True)
+        m = layer.moe if copy else nvfp4_moe.MoE4(layer.moe.routed_experts, layer.moe.shared)
+        assert nvfp4_moe.moe(x, None, layer.router, m, buf, CFG, prompt_pass=True) is None
+        out[copy] = buf.y[:rows].clone()
+        del buf
+    old, new = out[False], out[True]
+    assert torch.equal(old[:, TOP], new[:, TOP])
+    assert not torch.equal(old[:, :TOP], new[:, :TOP])          # the W4A4 kernels wrote the routed slots
+    assert torch.isfinite(new.float()).all()
+    assert _relative(new[:, :TOP].float(), old[:, :TOP].float()) < 0.2

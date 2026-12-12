@@ -178,3 +178,28 @@ def test_rows_quantize_under_the_largest_input_scale_and_alpha_is_its_fp32_produ
     assert made.g_act == float(torch.tensor(1.0) / torch.tensor(0.04, dtype=torch.float32))
     assert (made.width, made.dims) == (n, k)
     assert made.nbytes() == 2 * (e * n * k // 2 + e * n * k // 16) + (e * k * n // 2 + e * k * n // 16)
+
+
+def _plan_items() -> set[int]:
+    """The item sizes the grouped plan's binding (experts.cpp ``plan``) accepts."""
+
+    import re
+    from pathlib import Path
+
+    from tensorfold.cuda import experts as grouped
+
+    source = (Path(grouped.__file__).parent / "experts.cpp").read_text()
+    body = source[source.index("void plan("):]
+    body = body[:body.index("\n}\n")]
+    return {int(n) for n in re.findall(r"tile == (\d+)", body)}
+
+
+def test_the_plan_takes_every_item_size_its_consumers_route_with():
+    """12 Dec prefill window: the binding took 16 and 64 pairs an item, so every W4A4 pass (128) died in route with
+    "items hold 16 pairs (decode) or 64 (prefill)". The CPU tests never reached the binding."""
+
+    from tensorfold.cuda import experts as grouped
+    from tensorfold.cuda.nvfp4 import experts as nvx
+
+    wanted = {grouped.TILE, grouped.PREFILL_TILE, nvx.PREFILL_TILE, nvx.TILE_ITEM, ck.TILE_ITEM}
+    assert wanted <= _plan_items()
