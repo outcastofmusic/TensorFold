@@ -231,20 +231,21 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         self.memory_gate.waits += any(s.waiting for s in live)
         return ended
 
-    def _slot_for(self, prompt: list[int], reuse: bool):
-        """Reuse kept prefixes, preferring the graph slot among otherwise free destinations."""
+    def _slot_for(self, prompt: list[int], reuse: bool, salt: str | None = None):
+        """Reuse kept prefixes with ``salt``, preferring the graph slot among otherwise free destinations."""
 
         if self.solo is not None and any(st is self.solo.st for st in self.free):
             self.free = [st for st in self.free if st is not self.solo.st] + [self.solo.st]
-        return prefixes.slot_for(self, prompt, reuse)
+        return prefixes.slot_for(self, prompt, reuse, salt)
 
-    def _remember(self, ids: list[int], st: State, snap: dict, tail) -> None:
-        prefixes.remember(self, ids, st, snap, tail)
+    def _remember(self, ids: list[int], st: State, snap: dict, tail, salt: str | None = None) -> None:
+        prefixes.remember(self, ids, st, snap, tail, salt)
 
     def _on_disk(self, s: Stream):
-        """The disk state ``s`` resumes from when it is a longer prefix of the prompt than any kept in memory."""
+        """The disk state ``s`` resumes from when it is a longer prefix of the prompt than any kept in memory. A salted
+        request reads none: the disk store holds unsalted states only."""
 
-        if self.disk is None or not s.draft or s.vision is not None or s.transient:
+        if self.disk is None or not s.draft or s.vision is not None or s.transient or s.cache_salt is not None:
             return None
         best = prefixes.longest(self.kept, list(s.prompt))
         return self.disk.find(s.prompt, len(best[0]) if best is not None else 0, lambda e: True)
@@ -267,7 +268,7 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             return 0
         from .disk import persist
 
-        return persist(self.disk, self.kept, stop)
+        return persist(self.disk, prefixes.unsalted(self.kept), stop)
 
     def live(self) -> int:
         return len(self.streams) + len(self.filling)
@@ -347,7 +348,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             st, resume, s.cached = self._prepare_admission(s, told)
         else:
             entry = self._on_disk(s)             # a longer prefix on disk than any kept here: a slot of its own
-            st, resume, s.cached = self._slot_for(list(s.prompt), s.draft and s.vision is None and entry is None)
+            st, resume, s.cached = self._slot_for(list(s.prompt), s.draft and s.vision is None and entry is None,
+                                                  s.cache_salt)
         if self.w.comm is None:
             try:
                 if not self._grow(st, len(s.prompt) + self.depth + 2,
@@ -357,7 +359,7 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
                 if resume is None:
                     self.free.append(st)
                 else:
-                    self._remember(list(s.prompt[:s.cached]), st, resume["state"], resume["tail"])
+                    self._remember(list(s.prompt[:s.cached]), st, resume["state"], resume["tail"], s.cache_salt)
                 raise
             except Exception:                    # the request fails; its slot goes back, as below
                 self._give_back(st)
@@ -458,7 +460,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         try:
             if pieces:                                 # the window and the pass: each layer's experts once for both
                 pends = self._end_rows(pieces, psegs)
-                logits, heads = compute_mixed(self.w, segs, self.buf, psegs, self.pbuf, ends=pends, cuts=cuts)
+                logits, heads = compute_mixed(self.w, segs, self.buf, psegs, self.pbuf, ends=pends, cuts=cuts,
+                                              score=self._scored(pieces, psegs))
                 heads = heads[:len(pends)].clone() if pends else None
                 candidates = self._prompt_candidates(len(pends))
             else:
@@ -594,7 +597,7 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         if st.mtp_len != st.pos - 1:                     # a head that lost rows earlier: no state to resume
             return
         tail = self.buf.streams[a0 + kept_rows - 1:a0 + kept_rows].clone()
-        self._remember(list(s.prompt) + list(s.committed), st, st.snapshot(), tail)
+        self._remember(list(s.prompt) + list(s.committed), st, st.snapshot(), tail, s.cache_salt)
 
     def _learn(self, live: list, windows: list, paths: list, positions: list[int], ms: float, alone: bool) -> None:
         """Each stream's verified window teaches ``spec`` its calibration; a round run by one stream alone, its prices

@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import inspect
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,7 +19,8 @@ from tensorfold.engine import grammar
 from tensorfold.server.cancellation import RequestCancelled
 from tensorfold.server.errors import CONTEXT_LIMIT, RequestError, refusal
 from tensorfold.server.messages import validate_modalities
-from tensorfold.server.probabilities import TokenBytes, probability_options
+from tensorfold.server.probabilities import (CompletionProbabilities, TokenBytes, completion_probability_options,
+                                             probability_options)
 from tensorfold.server.request_options import (_EFFORT_ORDER, heard_effort, parse_numbers, template_effort,
                                                thinking_fields)
 from tensorfold.server.stopping import matched_stop, stop_options
@@ -46,6 +49,10 @@ from tensorfold.vision.images import DEFAULT_LIMITS, ImageLimits
 _MADE = threading.Lock()                # guards the lazily made per-app ``Turns``
 
 _SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "seed")
+# cache_salt is kept only as its HMAC under this key (upstream TensorFold #3222): no kept state's key can be tested
+# against a guessed salt, and the salt itself is never stored or logged. A new key at each start
+_SALT_KEY = secrets.token_bytes(32)
+SALT_BYTES = 1024
 _CONTINUE_MARK = "\x00tensorfold-continue\x00"   # no template trims it, and no message holds it
 
 
@@ -63,6 +70,10 @@ class PreparedRequest:
     think_budget: int = 0   # reply tokens before the server closes a think block the reply leaves open (0: no limit)
     guard: GuardConfig | None = None   # the thinking guard as this request sets it (None: no guard)
     prefilled: bool = False  # the prompt ends in a thinking_prefill
+    cache_salt: str | None = None   # the HMAC of the request's cache_salt: kept states are shared only within it
+    # a text completion's echo, integer logprobs and prompt_logprobs, and the prompt's text an echo returns
+    probabilities: CompletionProbabilities = field(default_factory=CompletionProbabilities)
+    prompt_text: str = ""
 
 
 _CALL_NAME = re.compile(r"<function=([^>\s]+)>|\"name\"\s*:\s*\"([^\"]+)\"")
@@ -194,13 +205,16 @@ class App:
         asked = body.get("model") if isinstance(body, dict) else None
         return asked if isinstance(asked, str) and asked in self.model_ids else self.served
 
-    def _check_fields(self, body: dict[str, Any]) -> str | None:
+    def _check_fields(self, body: dict[str, Any], chat: bool | None = None) -> str | None:
         import inspect
 
         if not isinstance(body, dict):
             return "the request body must be a JSON object"
+        chat = "messages" in body if chat is None else chat
         try:
-            probability_options(body, supported=bool(getattr(self.engine, "supports_logprobs", False)))
+            if chat:
+                probability_options(body, supported=bool(getattr(self.engine, "supports_logprobs", False)))
+            self._completion_probabilities(body, chat)
         except RequestError as exc:
             return str(exc)
         if body.get("draft", True) is False and "draft" not in inspect.signature(self.engine.generate).parameters:
@@ -214,6 +228,39 @@ class App:
         if problem is None and grammar.request_spec(body) and getattr(self.engine, "refuses_structured_output", None):
             problem = self.engine.refuses_structured_output       # e.g. Flash Next on two ranks with --parallel
         return problem
+
+    def _completion_probabilities(self, body: dict[str, Any], chat: bool) -> CompletionProbabilities:
+        """A text completion's ``echo``, integer ``logprobs`` and ``prompt_logprobs``, refused where this engine cannot
+        answer them. The prompt's rows need ``scores_prompts``: a fresh prefill that heads every prompt row."""
+
+        asked = completion_probability_options(body, chat)
+        if asked.top is not None and not getattr(self.engine, "supports_logprobs", False):
+            raise RequestError("logprobs are not supported by this model or backend")
+        if asked.prompt and not getattr(self.engine, "scores_prompts", False):
+            raise RequestError(f"prompt logprobs (echo with logprobs, or prompt_logprobs) are not supported by this "
+                               f"model's CUDA engine ({type(self.engine).__name__})")
+        return asked
+
+    def _cache_salt(self, body: dict[str, Any]) -> str | None:
+        """The HMAC of the request's ``cache_salt``, or None without one. Kept prompt states are resumed only by
+        requests with the same salt, and unsalted ones only by unsalted requests; salted states stay in memory, off
+        the disk store (upstream TensorFold #3222, #4504). An engine that cannot keep them apart refuses the salt."""
+
+        salt = body.get("cache_salt")
+        if salt is None:
+            return None
+        if not isinstance(salt, str) or not salt or len(salt.encode()) > SALT_BYTES:
+            raise RequestError(f"cache_salt must be a non-empty string of at most {SALT_BYTES} bytes")
+        if not getattr(self.engine, "keeps_salts", False):
+            raise RequestError(f"cache_salt: this model's CUDA engine ({type(self.engine).__name__}) cannot keep "
+                               "prompt states apart by salt")
+        return hmac.new(_SALT_KEY, salt.encode(), hashlib.sha256).hexdigest()
+
+    def echo_text(self, body: dict[str, Any], prompt: list[int]) -> str:
+        """The prompt an ``echo`` returns: a text prompt as sent, token ids as their text."""
+
+        text = body.get("prompt")
+        return text if isinstance(text, str) else self.tok.decode(prompt, skip_special_tokens=False)
 
     def _grammars(self) -> grammar.Grammars:
         return grammar.compiler(self, getattr(self, "model_dir", None), self.engine.eos)
@@ -366,6 +413,8 @@ class App:
         validate_modalities(body)
         ToolCallPolicy(body)
         ignore_eos, stop = stop_options(body)
+        salt = self._cache_salt(body)
+        asked = self._completion_probabilities(body, chat)
         max_tokens = self._requested_tokens(body)
         try:
             tools = active_tool_specs(body.get("tools"), body.get("tool_choice"))
@@ -394,13 +443,18 @@ class App:
         budget = parse_numbers({"thinking_budget": body.get("thinking_budget")})["thinking_budget"]
         budget = int(budget or getattr(self, "thinking_budget", 0)) if chat and thinking else 0     # 0: the default
         spec = grammar.request_spec(body)
-        top = probability_options(body, supported=bool(getattr(self.engine, "supports_logprobs", False)))
+        top = probability_options(body, supported=bool(getattr(self.engine, "supports_logprobs", False))) \
+            if chat else None
         if top is not None:
             if not chat or body.get("stream") or thinking or tools or stop or spec is not None or budget:
                 raise RequestError("logprobs support nonstreamed text chat with thinking off, without tools, "
                                    "stop strings or structured output")
-            if not hasattr(self, "_probability_decoder"):
-                self._probability_decoder = TokenBytes(self.tok)
+        if asked.echo or asked.top is not None or asked.prompt:
+            if body.get("stream") or stop or spec is not None:
+                raise RequestError("echo, logprobs and prompt_logprobs on /v1/completions support unstreamed "
+                                   "completions without stop strings or structured output")
+        if (top is not None or asked.top is not None or asked.prompt) and not hasattr(self, "_probability_decoder"):
+            self._probability_decoder = TokenBytes(self.tok)
         compiled = (spec, self._grammars().compile(spec)) if spec is not None else None
         prefill = ""
         if chat:
@@ -459,7 +513,7 @@ class App:
                 return PreparedRequest(rendered.tokens, max_tokens, tools, thinking,
                                        self.sampling_for(body, rendered.tokens), ignore_eos=ignore_eos, stop=stop,
                                        vision=rendered.vision, grammar=compiled, think_budget=budget,
-                                       guard=self._guard(body, thinking))
+                                       guard=self._guard(body, thinking), cache_salt=salt)
             text = render(body["messages"])
             prompt = self._prompt_ids().encode(text)
             thinking = thinking and not answering(text)
@@ -481,7 +535,8 @@ class App:
         # sampling is resolved here, so a malformed control is refused before a stream opens
         return PreparedRequest(prompt, max_tokens, tools, thinking, self.sampling_for(body, prompt),
                                ignore_eos=ignore_eos, stop=stop, grammar=compiled, think_budget=budget,
-                               guard=self._guard(body, chat and thinking), prefilled=bool(prefill))
+                               guard=self._guard(body, chat and thinking), prefilled=bool(prefill), cache_salt=salt,
+                               probabilities=asked, prompt_text=self.echo_text(body, prompt) if asked.echo else "")
 
     def token_ids(self, value: Any, field: str = "prompt") -> list[int]:
         """Token ids as a request gives them (a list, or a list holding one list); RequestError outside the
@@ -524,15 +579,17 @@ class App:
             raise RequestError("the request body must be a JSON object")
         return {"prompt": self.tok.decode(self.token_ids(body.get("tokens"), "tokens"), skip_special_tokens=False)}
 
-    def check(self, body: dict[str, Any], *, prepared: PreparedRequest | None = None) -> str | None:
+    def check(self, body: dict[str, Any], *, prepared: PreparedRequest | None = None,
+              chat: bool | None = None) -> str | None:
         """Why the request cannot run, or None; rendered before a stream's headers are sent."""
 
-        problem = self._check_fields(body)
+        chat = isinstance(body, dict) and "messages" in body if chat is None else chat
+        problem = self._check_fields(body, chat)
         if problem:
             return problem
         if prepared is None:
             try:
-                prepared = self._prepare(body, "messages" in body)
+                prepared = self._prepare(body, chat)
             except RequestError as exc:
                 return str(exc)
         limit = self._context_limit()
@@ -553,11 +610,11 @@ class App:
         return None
 
     def prepare(self, body: dict[str, Any], chat: bool) -> PreparedRequest:
-        problem = self._check_fields(body)
+        problem = self._check_fields(body, chat)
         if problem:
             raise refusal(problem)
         prepared = self._prepare(body, chat)
-        problem = self.check(body, prepared=prepared)
+        problem = self.check(body, prepared=prepared, chat=chat)
         if problem:
             raise refusal(problem)
         limit = self._context_limit()
@@ -674,13 +731,21 @@ class App:
         draft = body.get("draft", True) is not False
         gate = self._call_gate(prompt, tools) if tools and tool_choice_requires_call(body.get("tool_choice")) else None
 
-        options: dict[str, Any] = {} if draft else {"draft": False}
-        probabilities = None
-        if body.get("logprobs"):
-            from tensorfold.engine.probabilities import Probabilities
+        from tensorfold.engine.probabilities import Probabilities, PromptProbabilities
 
+        asked = prepared.probabilities
+        probabilities = None
+        if chat and body.get("logprobs"):
             probabilities = Probabilities(body.get("top_logprobs") or 0, len(prompt), max_tokens)
+        elif asked.prompt:              # every prompt row is scored by a fresh prefill: no kept state, no drafts
+            probabilities, draft = PromptProbabilities(asked.width, len(prompt), max_tokens), False
+        elif asked.top is not None:
+            probabilities = Probabilities(asked.width, len(prompt), max_tokens)
+        options: dict[str, Any] = {} if draft else {"draft": False}
+        if probabilities is not None:
             options["probabilities"] = probabilities
+        if prepared.cache_salt is not None:
+            options["cache_salt"] = prepared.cache_salt
         if takes_stop_eos:
             options["stop_eos"] = not prepared.ignore_eos
         shaped = prepared.grammar is not None or prepared.think_budget > 0
@@ -812,17 +877,38 @@ class App:
         print_done(len(prompt), (cached or [0])[0], thinking, out, finish, stats, request)
         if body.get("return_token_ids"):              # the reply's ids in the "tensorfold" block, for exactness checks
             stats = {**(stats or {}), "token_ids": [int(t) for t in out]}
-        logprobs = (self._probability_decoder.format(probabilities.emitted(out), ends)
-                    if probabilities is not None else None)
+        logprobs, completion = None, {}
+        if chat and probabilities is not None:
+            logprobs = self._probability_decoder.format(probabilities.emitted(out), ends)
+        elif not chat:
+            completion = self._completion_logprobs(prompt, out, ends, asked, probabilities, prepared.prompt_text)
         # the calls already sent as deltas; the handler sends the rest (a call the streamer could not follow)
         streamed = (cut_streamed if cut is not None
                     else calls_stream.index + 1 if calls_stream is not None and calls_stream.streamed else 0)
         return {"final": final, "calls": calls, "finish": finish, "content": content, "reasoning": reasoning,
                 "stop_sequence": matched_stop(raw_text, stops.strings),
-                **({"logprobs": logprobs} if logprobs is not None else {}),
+                **({"logprobs": logprobs} if logprobs is not None else {}), **completion,
                 "prompt_tokens": len(prompt), "completion_tokens": len(out), "cached_tokens": (cached or [0])[0],
                 "reasoning_tokens": reasoning_count(out, self.tok.token_to_id("</think>") if chat and thinking else None),
                 "stats": stats, "calls_streamed": streamed}
+
+    def _completion_logprobs(self, prompt: list[int], out: list[int], ends: tuple[int, ...],
+                             asked: CompletionProbabilities, probabilities: Any, prompt_text: str) -> dict[str, Any]:
+        """A text completion's ``echo_text``, legacy ``logprobs`` and vLLM ``prompt_logprobs``, as asked."""
+
+        reply: dict[str, Any] = {}
+        if asked.echo:
+            reply["echo_text"] = prompt_text
+        if probabilities is None:
+            return reply
+        decoder = self._probability_decoder
+        prompt_rows = probabilities.prompt_rows(prompt) if asked.prompt else []
+        if asked.top is not None:
+            reply["logprobs"] = decoder.legacy(prompt if asked.echo else None, prompt_rows if asked.echo else [],
+                                               probabilities.emitted(out), asked.top, 0, ends)
+        if asked.prompt_top is not None:
+            reply["prompt_logprobs"] = decoder.prompt_logprobs(prompt, prompt_rows, asked.prompt_top)
+        return reply
 
     def persist(self) -> dict[str, Any]:
         """Write every kept prompt state not on disk yet and answer once they are (``POST /internal/persist``, which

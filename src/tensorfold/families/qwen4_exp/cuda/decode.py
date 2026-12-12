@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from tensorfold.cuda.kernels.gdn import MARKS
-from tensorfold.cuda.logprobs import capture
+from tensorfold.cuda.logprobs import capture, prompt_rows
 
 from tensorfold.cuda.sampling import comm_gather, nucleus_rows, sample_rows
 from tensorfold.engine.exact_sampling import MARGIN, Sampling, choose_rows
@@ -370,9 +370,10 @@ def cap_points(start: int, end: int, points, marks: int) -> tuple[int, list[int]
 
 @torch.no_grad()
 def prefill_chunk(e: Engine, prompt: Sequence[int], start: int, *, mtp: bool = True, points: Sequence[int] = (),
-                  end: int | None = None) -> tuple[torch.Tensor | None, dict[int, dict]]:
+                  end: int | None = None, probabilities=None) -> tuple[torch.Tensor | None, dict[int, dict]]:
     """Commit up to ``e.prefill_rows`` rows from ``start`` (the last chunk returns its logits); each of ``points`` in
-    (start, end], up to MARKS inside, maps to what a fresh prefill of prompt[:point] leaves: {"state", "tail"}."""
+    (start, end], up to MARKS inside, maps to what a fresh prefill of prompt[:point] leaves: {"state", "tail"}.
+    ``probabilities`` that ask for the prompt's rows (``PromptProbabilities``) get every row's."""
 
     w, st, pb = e.w, e.st, e.pbuf
     end = min(start + e.prefill_rows, len(prompt) if end is None else end)
@@ -383,8 +384,10 @@ def prefill_chunk(e: Engine, prompt: Sequence[int], start: int, *, mtp: bool = T
     if any(not 0 < r <= R for r in rows):
         raise ValueError(f"kept points {sorted(points)} lie outside the chunk ({start}, {end}]")
     cuts = [Cut(r) for r in rows if r < R]                # inside the chunk, not at its end
+    score = ([(0, R, lambda rows, r0: prompt_rows(rows, prompt, start + r0, probabilities))]
+             if getattr(probabilities, "prompt", False) else [])
     # only the prompt's last row is sampled: the head runs on the final chunk alone
-    logits = forward(w, st, pb, chunk, logits=final, cuts=cuts)
+    logits = forward(w, st, pb, chunk, logits=final, cuts=cuts, score=score)
     last = logits.clone() if final else None
     e.last_streams = pb.streams[R - 1:R].clone()
     use_mtp = _absorbs(e, mtp)
@@ -413,6 +416,8 @@ def prefill(e: Engine, prompt: Sequence[int], sampling: Sampling | None, *, mtp:
 
     if vision is not None and (resume is not None or keep_at is not None or stops or keep is not None):
         raise ValueError("an image prompt prefills from its start and keeps no token-only snapshot")
+    if getattr(probabilities, "prompt", False) and resume is not None:
+        raise ValueError("a prompt's log probabilities need a fresh prefill: no kept state holds its rows")
     start, last = prefill_begin(e, prompt, mtp=mtp, resume=resume), None
     if vision is not None:
         image_rows.attach(e.st, vision, len(prompt))
@@ -421,7 +426,7 @@ def prefill(e: Engine, prompt: Sequence[int], sampling: Sampling | None, *, mtp:
     saved = resume if keep_at == start else None
     points = {p for p in stops if start < p < len(prompt)} | ({keep_at} if keep_at is not None else set())
     for start, end, here in chunk_plan(start, len(prompt), e.prefill_rows, points, marks):
-        last, kept = prefill_chunk(e, prompt, start, mtp=mtp, points=here, end=end)
+        last, kept = prefill_chunk(e, prompt, start, mtp=mtp, points=here, end=end, probabilities=probabilities)
         for point, k in kept.items():
             if point == keep_at:
                 saved = k

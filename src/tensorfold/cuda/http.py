@@ -289,9 +289,14 @@ def make_handler(app: App):
                 if result.get("logprobs") is not None:
                     payload["choices"][0]["logprobs"] = result["logprobs"]
             else:
+                # echo returns the prompt before the reply; logprobs is OpenAI's legacy object (null unless asked),
+                # and prompt_logprobs sits in the choice, where vLLM puts it
+                choice = {"index": 0, "text": result.get("echo_text", "") + result["content"],
+                          "logprobs": result.get("logprobs"), "finish_reason": result["finish"]}
+                if "prompt_logprobs" in result:
+                    choice["prompt_logprobs"] = result["prompt_logprobs"]
                 payload = {"id": rid, "object": "text_completion", "created": created, "model": model,
-                           "choices": [{"index": 0, "text": result["content"], "finish_reason": result["finish"]}],
-                           "usage": usage, "tensorfold": result["stats"]}
+                           "choices": [choice], "usage": usage, "tensorfold": result["stats"]}
             if result.get("stop_sequence") is not None:
                 payload["stop_sequence"] = result["stop_sequence"]
             self._json(200, payload)

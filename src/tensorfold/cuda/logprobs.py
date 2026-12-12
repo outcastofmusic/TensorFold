@@ -43,16 +43,22 @@ def capture(logits, tokens, positions, probabilities, rows=None):
         return
     if rows is not None:
         logits = logits.index_select(0, torch.tensor(rows, dtype=torch.long, device=logits.device))
-    if not logits.is_cuda or logits.ndim != 2 or logits.shape[0] != len(tokens) or logits.stride(1) != 1:
-        raise ValueError("probabilities need CUDA target rows and one accepted token per row")
+    if logits.ndim != 2 or logits.shape[0] != len(tokens) or logits.stride(1) != 1:
+        raise ValueError("probabilities need target rows and one accepted token per row")
     n, vocab = logits.shape
-    tiles = tr.cdiv(vocab, 1024)
-    parts = torch.empty((n, tiles, 2), dtype=torch.float32, device=logits.device)
-    lse = torch.empty((n,), dtype=torch.float32, device=logits.device)
-    _parts[(n, tiles)](logits, parts, logits.stride(0), vocab, tiles, 1024, num_warps=4)
-    _finish[(n,)](parts, lse, tiles, tr.next_power_of_2(tiles), num_warps=4)
+    if logits.is_cuda:
+        tiles = tr.cdiv(vocab, 1024)
+        parts = torch.empty((n, tiles, 2), dtype=torch.float32, device=logits.device)
+        lse = torch.empty((n,), dtype=torch.float32, device=logits.device)
+        _parts[(n, tiles)](logits, parts, logits.stride(0), vocab, tiles, 1024, num_warps=4)
+        _finish[(n,)](parts, lse, tiles, tr.next_power_of_2(tiles), num_warps=4)
+    else:                                        # the CPU engines' tests: torch's reduction, not the GPU's tree
+        lse = torch.logsumexp(logits.float(), dim=1)
     ids = torch.tensor(tokens, dtype=torch.long, device=logits.device)[:, None]
-    chosen = (logits.gather(1, ids).float()[:, 0] - lse).cpu().tolist()
+    picked = logits.gather(1, ids)
+    chosen = (picked.float()[:, 0] - lse).cpu().tolist()
+    # vLLM's rank: 1 + the tokens scored strictly above this one, so tied tokens share a rank
+    ranks = ((logits > picked).sum(dim=1) + 1).cpu().tolist() if getattr(probabilities, "ranks", False) else None
     labels = getattr(probabilities, "labels", None)
     if labels:                                   # a decision: the label logits at the prompt's last position
         picked = logits.index_select(1, torch.tensor(labels, dtype=torch.long, device=logits.device)).float()
@@ -71,4 +77,15 @@ def capture(logits, tokens, positions, probabilities, rows=None):
         alternatives = top_ids.cpu().tolist()
     else:
         alternatives, scores = [[] for _ in tokens], [[] for _ in tokens]
-    probabilities.add(positions, tokens, chosen, alternatives, scores)
+    probabilities.add(positions, tokens, chosen, alternatives, scores, ranks)
+
+
+def prompt_rows(logits, prompt, first: int, probabilities) -> None:
+    """Capture the prompt tokens that ``logits`` predict: row ``i`` is prompt row ``first + i``, which predicts the
+    token at position ``first + i + 1``. The prompt's last row predicts the reply's first token, which the prefill
+    captures when it samples it, so it is left out here."""
+
+    n = min(logits.shape[0], len(prompt) - 1 - first)
+    if n > 0:
+        capture(logits[:n], list(prompt[first + 1:first + 1 + n]), list(range(first + 1, first + 1 + n)),
+                probabilities)

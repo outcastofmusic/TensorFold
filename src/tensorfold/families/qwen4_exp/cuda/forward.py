@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -432,13 +432,42 @@ def layer_forward(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R:
     return (moe_mode, a, wts, b.inj_m)
 
 
+SCORE_ROWS = 128     # prompt rows a scored block heads at once: 128 x the vocabulary in bf16 (63 MB at 248K)
+
+Scored = tuple[int, int, Callable[[torch.Tensor, int], None]]
+
+
+def _score(mixer: HC, w: Weights, b: Buffers, R: int, score: Sequence[Scored]) -> None:
+    """Head every row of each ``(r0, r1, sink)`` span of a prompt pass and hand ``sink`` the logits of each block
+    with its first row. The read-out takes its rows' stream scales from b.pss[:n], so each block's are moved there
+    and all of them put back after, for the ends' head."""
+
+    c = w.cfg
+    scales = b.pss[:R].clone()
+    out = torch.empty((min(SCORE_ROWS, b.rows), w.head.n), dtype=b.logits.dtype, device=b.logits.device)
+    try:
+        for r0, r1, sink in score:
+            for a in range(r0, r1, len(out)):
+                n = min(len(out), r1 - a)
+                b.pss[:n].copy_(scales[a:a + n])
+                _readout(mixer, b, b.streams[a:a + n], n, c.eps, c.streams, c.low, None)
+                sink(_mm(b.mixed[:n], w.head, b.xs_mixed[:n], out[:n], b), a)
+    finally:
+        b.pss[:R].copy_(scales)
+
+
 def finish(w: Weights, mixer: HC, b: Buffers, R: int, pending, logits: bool = True,
-           ends: Sequence[int] = ()) -> torch.Tensor | None:
-    """The last write-back, mixer and head; a prompt pass heads only its ``ends`` rows."""
+           ends: Sequence[int] = (), score: Sequence[Scored] = ()) -> torch.Tensor | None:
+    """The last write-back, mixer and head; a prompt pass heads only its ``ends`` rows, and every row of ``score``'s
+    spans (``_score``)."""
 
     c = w.cfg
     b.streams[:R].copy_(b.h[:R])
     _writeback(b.streams, b, R, c, pending)
+    if score:
+        if not b.prefill or w.comm is not None:
+            raise ValueError("prompt rows are scored in a prompt pass on one GPU")
+        _score(mixer, w, b, R, score)
     if b.prefill:
         if len(ends) > 1:
             at = torch.tensor(list(ends), dtype=torch.long, device=b.pss.device)
@@ -523,8 +552,8 @@ def read_ahead(w: Weights, windows: Sequence[tuple[np.ndarray, Sequence[int]]]) 
 
 
 def compute(w: Weights, segs: Sequence[Seg], b: Buffers, *, logits: bool = True, context: int | None = None,
-            ends: Sequence[int] = (), cuts: Sequence[Cut] = (), features=None):
-    """The forward's GPU work on staged rows (capturable); ``context`` bounds attention, ``ends`` get the head, ``cuts`` keep states."""
+            ends: Sequence[int] = (), cuts: Sequence[Cut] = (), features=None, score: Sequence[Scored] = ()):
+    """The forward's GPU work on staged rows (capturable); ``context`` bounds attention, ``ends`` get the head, ``cuts`` keep states, ``score``'s spans get the head block by block (``_score``)."""
 
     c = w.cfg
     R = segs[-1][2]
@@ -537,7 +566,7 @@ def compute(w: Weights, segs: Sequence[Seg], b: Buffers, *, logits: bool = True,
     pending = None
     for layer in w.layers:
         pending = layer_forward(layer, w, segs, b, R, pending, context=context, cuts=cuts)
-    return finish(w, w.mixer, b, R, pending, logits=logits, ends=ends)
+    return finish(w, w.mixer, b, R, pending, logits=logits, ends=ends, score=score)
 
 
 def converges(w: Weights) -> bool:
@@ -548,7 +577,7 @@ def converges(w: Weights) -> bool:
 
 
 def compute_mixed(w: Weights, dsegs: Sequence[Seg], db: Buffers, psegs: Sequence[Seg], pb: Buffers, *,
-                  ends: Sequence[int] = (), cuts: Sequence[Cut] = ()) -> tuple:
+                  ends: Sequence[int] = (), cuts: Sequence[Cut] = (), score: Sequence[Scored] = ()) -> tuple:
     """A decode window and a prompt pass in one forward, each on its own kernels and bits, experts read once."""
 
     c = w.cfg
@@ -565,19 +594,19 @@ def compute_mixed(w: Weights, dsegs: Sequence[Seg], db: Buffers, psegs: Sequence
         pb.mixed[Rp:Rp + Rd].copy_(db.mixed[:Rd])
         mode, y, wts = moe_block(layer, w, pb, Rp + Rd)
         dp, pp = (mode, y[Rp:], wts[Rp:], db.inj_m), (mode, y[:Rp], wts[:Rp], pb.inj_m)
-    return finish(w, w.mixer, db, Rd, dp), finish(w, w.mixer, pb, Rp, pp, logits=bool(ends), ends=ends)
+    return finish(w, w.mixer, db, Rd, dp), finish(w, w.mixer, pb, Rp, pp, logits=bool(ends), ends=ends, score=score)
 
 
 @torch.no_grad()
 def forward(w: Weights, st: State, b: Buffers, tokens: Sequence[int], *, logits: bool = True,
-            cuts: Sequence[Cut] = (), features=None):
+            cuts: Sequence[Cut] = (), features=None, score: Sequence[Scored] = ()):
     """Rows for ``tokens`` at positions st.pos .. st.pos + R - 1: logits [R, V] bf16 (a view of b.logits) and the residual streams b.streams[:R]. The committed state is unchanged until ``commit``; ``cuts`` (a prompt chunk, up to MARKS): keep each DeltaNet layer's state at their rows."""
 
     rows = [cut.row for cut in cuts]
     if cuts and not (b.prefill and len(cuts) <= MARKS and all(cut.at == 0 for cut in cuts)
                      and len(set(rows)) == len(rows) and all(0 < r < len(tokens) for r in rows)):
         raise ValueError(f"a prompt chunk of {len(tokens)} rows has no kept points at rows {rows}")
-    return compute(w, stage(w, b, [(st, tokens)]), b, logits=logits, cuts=cuts, features=features)
+    return compute(w, stage(w, b, [(st, tokens)]), b, logits=logits, cuts=cuts, features=features, score=score)
 
 
 @triton.jit

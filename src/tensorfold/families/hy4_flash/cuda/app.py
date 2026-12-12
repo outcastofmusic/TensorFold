@@ -113,9 +113,17 @@ class Hy4App(App):
 
     def _prepare(self, body, chat: bool):
         if not chat and isinstance(body, dict) and isinstance(body.get("prompt"), str):   # served as its ids
-            add = flag(body, "add_special_tokens", False)
-            body = {**body, "prompt": self.raw_tok.encode(body["prompt"], add_special_tokens=add).ids}
+            add, text = flag(body, "add_special_tokens", False), body["prompt"]
+            prepared = super()._prepare({**body, "prompt": self.raw_tok.encode(text, add_special_tokens=add).ids},
+                                        chat)
+            if prepared.probabilities.echo:          # an echo returns the text as sent
+                prepared.prompt_text = text
+            return prepared
         return super()._prepare(body, chat)
+
+    def echo_text(self, body, prompt):
+        text = body.get("prompt")
+        return text if isinstance(text, str) else self.raw_tok.decode(prompt, skip_special_tokens=False)
 
     def tokenize(self, body):
         if not isinstance(body, dict) or "messages" in body or not isinstance(body.get("prompt"), str):
@@ -224,17 +232,24 @@ class Hy4Engine:
               f"one stream; {self.max_len}-token cache; {kept}; loaded in {time.perf_counter() - started:.1f}s",
               flush=True)
 
+    # logprobs come from the serial reference (one row a step); a prompt's rows from its fresh prefill; kept prompt
+    # states stay apart by cache_salt (``kept_states.Store``)
+    supports_logprobs = scores_prompts = keeps_salts = True
+
     @property
     def context_window(self) -> int:
         return self.max_len
 
     def generate(self, prompt: list[int], max_tokens: int, sampling, on_tokens: Callable[[list[int]], bool | None],
-                 draft: bool = True, stop_eos: bool = True, constraint=None) -> dict[str, Any]:
+                 draft: bool = True, stop_eos: bool = True, constraint=None, probabilities=None,
+                 cache_salt: str | None = None) -> dict[str, Any]:
         """Prefill, then one-row decode steps until an end token, ``max_tokens`` or ``on_tokens``' True.
         ``constraint``: the request's ``response_format`` grammar, which masks every sampled row.
 
-        A request resumes from the longest kept prefix of its prompt and keeps states at its message starts and
-        its end; ``draft: false``, the reference, prefills afresh and keeps nothing."""
+        A request resumes from the longest kept prefix of its prompt kept under its ``cache_salt`` and keeps states at
+        its message starts and its end; ``draft: false``, the reference, prefills afresh and keeps nothing. A request
+        with ``probabilities`` runs as the reference, and every token it makes reaches ``on_tokens`` (the call-block
+        wrappers too), so each row matches a token of the reply."""
 
         from tensorfold.cuda.kept_states import keep_points
 
@@ -245,21 +260,26 @@ class Hy4Engine:
         if room < 1:
             raise ValueError(f"a prompt of {len(prompt)} tokens leaves no room in the {self.max_len}-token context")
         max_tokens = max(1, min(int(max_tokens), room))
+        if probabilities is not None:
+            if constraint is not None:
+                raise ValueError("logprobs do not support structured output")
+            draft = False
         reuse = bool(draft) and self.store.on
-        hit = self.store.longest(prompt, False) if reuse else None
+        hit = self.store.longest(prompt, False, cache_salt) if reuse else None
         begin = len(hit.ids) if hit is not None else 0
+        hide = self.hide if probabilities is None else set()
 
         def keep(n: int, state: dict) -> None:
-            self.store.add(prompt[:n], state, None)
+            self.store.add(prompt[:n], state, None, cache_salt)
 
         def report(tokens: list[int]) -> bool | None:
-            shown = [t for t in tokens if t not in self.hide]
+            shown = [t for t in tokens if t not in hide]
             return on_tokens(shown) if shown or not tokens else None
 
         t0 = time.perf_counter()
         pending = prefill(self.e, prompt, sampling, resume=hit.state if hit is not None else None,
                           keeps=keep_points(prompt, begin, self.marks) if reuse else (), keep=keep,
-                          constraint=constraint)
+                          constraint=constraint, probabilities=probabilities)
         prefill_s = time.perf_counter() - t0
         drafting = bool(draft) and self.drafts
         stats: dict[str, Any] = {"prefill_s": round(prefill_s, 4), "cached": begin, "drafts": drafting,
@@ -273,7 +293,7 @@ class Hy4Engine:
             stats.update(drafted=res.stats["drafted"], accepted=res.stats["accepted"])
         else:
             res = serial_decode(self.e, pending, max_tokens, sampling, stop_eos=stop_eos, on_tokens=report,
-                                constraint=constraint)
+                                constraint=constraint, probabilities=probabilities)
         rounds = res.stats["rounds"] if drafting else res.rounds       # a drafted round commits one or more tokens
         stats.update(decode_s=round(res.seconds, 4), rounds=rounds, decode_tps=round(res.tokens_per_second, 2))
         return stats

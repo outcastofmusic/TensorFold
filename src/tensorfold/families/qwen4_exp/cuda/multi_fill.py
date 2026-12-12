@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from tensorfold.cuda.kernels.gdn import MARKS
-from tensorfold.cuda.logprobs import capture
+from tensorfold.cuda.logprobs import capture, prompt_rows
 from tensorfold.cuda.streams import Stream
 from tensorfold.env_flags import flag
 
@@ -122,7 +122,8 @@ class PromptPasses:
         try:
             segs = stage(self.w, self.pbuf, [(s.st, s.prompt[a:a + n]) for s, a, n in pieces])
             ends, cuts = self._end_rows(pieces, segs), self._cuts(pieces, segs)
-            logits = compute(self.w, segs, self.pbuf, logits=bool(ends), ends=ends, cuts=cuts)
+            logits = compute(self.w, segs, self.pbuf, logits=bool(ends), ends=ends, cuts=cuts,
+                             score=self._scored(pieces, segs))
             self._read_ahead(pieces)                     # after the launches, before commit clears ple_last
             heads = logits[:len(ends)].clone() if ends else None
             candidates = self._prompt_candidates(len(ends))
@@ -189,6 +190,15 @@ class PromptPasses:
         """The pass rows that end a prompt (each gets the head)."""
 
         return [a1 - 1 for (s, a, n), (_, _, a1) in zip(pieces, segs) if a + n == len(s.prompt)]
+
+    @staticmethod
+    def _scored(pieces, segs) -> list:
+        """The pass rows of each piece whose request asks for its prompt's log probabilities, with the sink that
+        captures them (``forward._score``): pass row ``a0 + i`` is prompt row ``a + i``."""
+
+        return [(a0, a0 + n, lambda rows, r0, s=s, a=a, a0=a0: prompt_rows(rows, s.prompt, a + r0 - a0,
+                                                                          s.probabilities))
+                for (s, a, n), (_, a0, _) in zip(pieces, segs) if getattr(s.probabilities, "prompt", False)]
 
     @staticmethod
     def _keep_at(s: Stream) -> int | None:
@@ -272,7 +282,7 @@ class PromptPasses:
             e, mtp, _, kept = self.fills[s.sid]
             self.fills[s.sid][2] = a + n
             for state, tail in kept or ():               # the piece's points (_absorb), each in (a, a + n]
-                self._remember(list(s.prompt[:state["pos"]]), s.st, state, tail)
+                self._remember(list(s.prompt[:state["pos"]]), s.st, state, tail, s.cache_salt)
             self.fills[s.sid][3] = None
             if a + n < len(s.prompt):
                 continue

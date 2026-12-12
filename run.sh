@@ -31,6 +31,10 @@
 # Qwen:  CONTEXT=262144  PARALLEL=8 (FP4-Local: 4)  KEPT=4 a stream (TENSORFOLD_KEPT_STATES)  KV=int8  THINK_BUDGET=8000 (0: none)  GUARD=1 (0: no guard; GUARD_MODEL a KnowLine or Clef folder, served under its folder's name, GUARD_NAME another)  GUARD_THRESHOLD=0.6 (Clef: 0.8)  VISION=1 (0: text only)  GRID=4096 (TENSORFOLD_GRID_ANCHORS; 0: off)
 # GLM:   CONTEXT=98304   THINK_BUDGET=8000 (0: none)   ANSWER_BUDGET=24576 (thinking off, no max_tokens asked; 0: none)   DRAFTER=cfontes (modal: the MIT one; none: no draft model, then CONTEXT=131072 fits)   COPIES=1 (0: no copy drafts in DFlash2 rounds)
 #        TIMING=0 (1: time the draft steps at start, which the `auto:...` draft chooser needs)
+#        GLM_NAME=glm-5.3-flash: the served name. RigMark Quality reads that name as an alias of nvidia/GLM-5.3-Flash-NVFP4
+#        and marks each reply that names it a model mismatch, so a SparkModelBench run sets another (glm-5.3-flash-tf).
+#        swap.py finds models by their default names and ./run.sh glm-5.3-flash defers to a running swap.py, so
+#        run ./run.sh stop first
 # Qwen FP4-Local: Qwen's settings, VISION=0 by default (the image tower run.sh converts belongs to the EXL3 pack)
 # Qwen 27B: CONTEXT=262144 (KV 64 KiB a token)  PARALLEL=8 (1: one stream)  THINK_BUDGET=8000 (0: none); no guard, no disk states
 # Hy4:   CONTEXT=65536  THINK_BUDGET=8000  HY4_DRAFT_HEAD=nvfp4  HY4_ADAPTIVE=1  HY4_FLOOR=0.15  HY4_KEYED=1  HY4_DEPTH=5
@@ -428,7 +432,7 @@ glm() {
         # serves without the copies
         local copies=()
         [ -z "${COPIES:-}" ] || copies=(-e "TF_GLM_DFLASH_COPIES=$COPIES")
-        serve tensorfold-glm -e TF_GLM_DENSE_PROMPT=1 -e TF_GLM_CALIBRATE="${TIMING:-0}" -e TENSORFOLD_MEMORY_RESERVE_GIB=11 "${copies[@]}" "${states[@]}" -- "$model" --tp 1 --host 127.0.0.1 --port "$PORT" --name glm-5.3-flash \
+        serve tensorfold-glm -e TF_GLM_DENSE_PROMPT=1 -e TF_GLM_CALIBRATE="${TIMING:-0}" -e TENSORFOLD_MEMORY_RESERVE_GIB=11 "${copies[@]}" "${states[@]}" -- "$model" --tp 1 --host 127.0.0.1 --port "$PORT" --name "${GLM_NAME:-glm-5.3-flash}" \
             --context "${CONTEXT:-$context}" --max-tokens "${CONTEXT:-$context}" "${drafter[@]}" "${budget[@]}" ${EXTRA:-}
         # no d1 beside GLM: GLM leaves 17 GiB, and d1's load took it under 8 GiB (2026-10-17)
         wait_ready tensorfold-glm "$PORT" && return 0

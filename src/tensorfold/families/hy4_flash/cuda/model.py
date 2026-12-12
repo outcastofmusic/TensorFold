@@ -677,18 +677,28 @@ def _sync(e: Engine) -> None:
         torch.cuda.synchronize()
 
 
+SCORE_ROWS = 256      # prompt rows a scored block heads at once: [256, vocabulary] fp32 logits (123 MB at 120K)
+
+
 @torch.no_grad()
 def prefill(e: Engine, prompt: Sequence[int], sampling, *, resume: dict | None = None,
-            keeps: Sequence[int] = (), keep: Callable[[int, dict], None] | None = None, constraint=None) -> int:
+            keeps: Sequence[int] = (), keep: Callable[[int, dict], None] | None = None, constraint=None,
+            probabilities=None) -> int:
     """Commit the prompt in chunks and return its first sampled token (position len(prompt)); ``constraint`` (a
     request's grammar, ``tensorfold.engine.grammar.Constraint``) masks that token's row and follows it.
 
     ``resume`` (an ``Engine.state`` of a strict prefix) starts at its length; ``keep(n, state)`` gets the state after
-    each of ``keeps``, which cut the chunks there."""
+    each of ``keeps``, which cut the chunks there. ``probabilities`` get the first token's row, and every prompt row
+    when they ask for them (``PromptProbabilities``): each chunk's normed rows go through the head in blocks."""
+
+    from tensorfold.cuda.logprobs import capture, prompt_rows
 
     prompt = [int(t) for t in prompt]
     if not prompt:
         raise ValueError("prefill needs at least one token")
+    scored = getattr(probabilities, "prompt", False)
+    if scored and resume is not None:
+        raise ValueError("a prompt's log probabilities need a fresh prefill: no kept state holds its rows")
     begin = 0 if resume is None else int(resume["pos"])
     if not 0 <= begin < len(prompt):
         raise ValueError("a resumed prompt must extend the kept positions")
@@ -707,12 +717,17 @@ def prefill(e: Engine, prompt: Sequence[int], sampling, *, resume: dict | None =
                 nxt = prompt[after:min(after + e.prefill_rows, next(p for p in stops if p > after))]
                 e.prefetch(nxt, after, prompt[max(0, after - 2):after])
             logits = e.forward(chunk, prompt=True)
+            if scored:                           # a prompt chunk runs eagerly, so ``normed`` holds its rows
+                for r in range(0, len(chunk), SCORE_ROWS):
+                    prompt_rows(e.head(e.normed[r:r + SCORE_ROWS]), prompt, s + r, probabilities)
             s += len(chunk)
         if keep is not None and stop < len(prompt):
             keep(stop, e.state(stop))
     if constraint is not None:
         constraint.mask(logits)
     pending = e.sample(logits)
+    if probabilities is not None:
+        capture(logits, [pending], [len(prompt)], probabilities)
     if constraint is not None:
         constraint.advance([pending])
     if keep is not None and len(prompt) in keeps:
@@ -722,9 +737,11 @@ def prefill(e: Engine, prompt: Sequence[int], sampling, *, resume: dict | None =
 
 @torch.no_grad()
 def serial_decode(e: Engine, pending: int, count: int, sampling, *, stop_eos: bool = True,
-                  on_tokens: Callable[[list[int]], bool | None] | None = None, constraint=None) -> DecodeResult:
+                  on_tokens: Callable[[list[int]], bool | None] | None = None, constraint=None,
+                  probabilities=None) -> DecodeResult:
     """``count`` tokens (the first is ``pending``), one row a step; stops after an end token or ``on_tokens``' True.
-    ``constraint`` masks each step's row by the request's grammar and follows the chosen token."""
+    ``constraint`` masks each step's row by the request's grammar and follows the chosen token; ``probabilities`` get
+    each token's row."""
 
     e.set_sampling(sampling)
     out = [int(pending)]
@@ -736,6 +753,10 @@ def serial_decode(e: Engine, pending: int, count: int, sampling, *, stop_eos: bo
         if constraint is not None:
             constraint.mask(logits)
         tok = e.sample(logits)
+        if probabilities is not None:                # the forward committed the last token: tok sits at e.pos
+            from tensorfold.cuda.logprobs import capture
+
+            capture(logits, [tok], [e.pos], probabilities)
         if constraint is not None:
             constraint.advance([tok])
         out.append(tok)

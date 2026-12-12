@@ -42,23 +42,25 @@ class GlmApp(App):
             self.warmer = warm.Warmer(engine.warm, lambda: turns.take(True), turns.give, turns.wanted,
                                       after=engine.persist if keeping else None)
 
-    def check(self, body: dict[str, Any], *, prepared: PreparedRequest | None = None) -> str | None:
+    def check(self, body: dict[str, Any], *, prepared: PreparedRequest | None = None,
+              chat: bool | None = None) -> str | None:
         """Validate the rendered prompt plus max_tokens against the engine context limit before streaming."""
 
-        problem = self._check_fields(body)
+        chat = isinstance(body, dict) and "messages" in body if chat is None else chat
+        problem = self._check_fields(body, chat)
         limit = getattr(self.engine, "limit", None)
         if problem or limit is None:
-            return problem or super().check(body, prepared=prepared)
+            return problem or super().check(body, prepared=prepared, chat=chat)
         if prepared is None:
             try:
-                prepared = self._prepare(body, "messages" in body)
+                prepared = self._prepare(body, chat)
             except RequestError as exc:
                 return str(exc)
         prompt = len(prepared.prompt)
         asked = body.get("max_tokens") or body.get("max_completion_tokens")
         need = prompt + (int(asked) if asked else 1)
         if need <= limit:
-            return super().check(body, prepared=prepared)
+            return super().check(body, prepared=prepared, chat=chat)
         detail = f"{prompt} prompt tokens plus max_tokens {int(asked)}" if asked else f"a {prompt}-token prompt"
         # OpenAI's wording, so prepare refuses it as context_length_exceeded (clients compact on it)
         return (f"{CONTEXT_LIMIT} {limit} tokens: this request needs a {need}-token context ({detail}), which exceeds "
