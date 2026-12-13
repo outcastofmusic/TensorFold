@@ -106,6 +106,7 @@ def test_a_window_the_kernels_were_not_checked_at_is_refused():
 
 def test_run_sh_passes_the_window_with_the_pack():
     text = (ROOT / "run.sh").read_text()
-    block = text[text.index('if [ -n "${HY4_EXL3_EXPERTS:-}" ]; then'):]
+    block = text[text.index('if [ -n "$exl3" ]; then'):]
     block = block[:block.index("    fi\n")]
-    assert '-e "TF_HY4_EXL3_WINDOW=$HY4_EXL3_WINDOW"' in block
+    assert "local window=${HY4_EXL3_WINDOW-2048}" in block           # on by default with the pack, empty: unset
+    assert '-e "TF_HY4_EXL3_WINDOW=$window"' in block
