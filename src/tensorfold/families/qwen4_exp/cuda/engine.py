@@ -607,12 +607,15 @@ class FlashNextEngine:
             raise ValueError(f"a prompt of {len(prompt)} tokens leaves no room in the {self.max_len}-token context")
         return max(1, min(max_tokens, room))
 
-    def _resume(self, prompt: list[int]):
-        """The longest kept state the prompt extends (with at least one new token), or None."""
+    def _resume(self, prompt: list[int], salt: str | None = None):
+        """The longest kept state with ``salt`` the prompt extends (with at least one new token), or None."""
+
+        from .prefixes import salt_of
 
         best = None
         for ids, snap in self.cache:
-            if len(ids) < len(prompt) and prompt[:len(ids)] == ids and (best is None or len(ids) > len(best[0])):
+            if len(ids) < len(prompt) and salt_of(snap) == salt and prompt[:len(ids)] == ids \
+                    and (best is None or len(ids) > len(best[0])):
                 best = (ids, snap)
         return best
 
@@ -625,8 +628,13 @@ class FlashNextEngine:
             n = len(hit[0])
             self.cache = [c for c in self.cache if len(c[0]) < n and hit[0][:len(c[0])] == c[0]] + [hit]
 
-    def _remember(self, ids: list[int], snap: dict) -> None:
-        self.cache = [c for c in self.cache if c[0] != ids][-(KEEP_SERIAL - 1):] + [(ids, snap)]
+    def _remember(self, ids: list[int], snap: dict, salt: str | None = None) -> None:
+        """Keep a state of the live rows. Each is a prefix of the rows a prefill extends (``_start_from``), so the
+        kept states share the salt of the request that started the rows."""
+
+        from .prefixes import marked
+
+        self.cache = [c for c in self.cache if c[0] != ids][-(KEEP_SERIAL - 1):] + [(ids, marked(snap, salt))]
 
     def persist(self, stop: Callable[[], bool]) -> int:
         """Write the kept states not on disk yet, once no request runs; the states written (0 without
@@ -645,7 +653,10 @@ class FlashNextEngine:
 
         from .disk import persist
 
-        return persist(self.disk, [(ids, self.e.st, kept["state"], kept["tail"]) for ids, kept in self.cache], stop)
+        from .prefixes import salt_of
+
+        return persist(self.disk, [(ids, self.e.st, kept["state"], kept["tail"]) for ids, kept in self.cache
+                                   if salt_of(kept) is None], stop)
 
     def _load_disk(self, entry):
         """Read a state from disk into the live state and keep it as the only one (the read overwrites the rows every
@@ -663,6 +674,19 @@ class FlashNextEngine:
 
     @property
     def supports_logprobs(self) -> bool:
+        return self.tp == 1
+
+    @property
+    def scores_prompts(self) -> bool:
+        """Whether a fresh prefill can head every prompt row (``PromptProbabilities``): one GPU, as logprobs."""
+
+        return self.tp == 1
+
+    @property
+    def keeps_salts(self) -> bool:
+        """Whether kept prompt states stay apart by ``cache_salt``: one GPU (two ranks mirror rank 0's states by
+        their lengths alone)."""
+
         return self.tp == 1
 
     def _serial(self, prompt: list[int], max_tokens: int, sampling, on_tokens, constraint=None,
@@ -688,7 +712,8 @@ class FlashNextEngine:
         return stats
 
     def _decode(self, prompt: list[int], max_tokens: int, sampling, on_tokens, hit, constraint=None,
-                stop_eos: bool = True, probabilities=None, points=None, vision=None) -> dict[str, Any]:
+                stop_eos: bool = True, probabilities=None, points=None, vision=None,
+                salt: str | None = None) -> dict[str, Any]:
         import torch
 
         from .decode import entry_end, mtp_decode, prefill, serial_decode
@@ -705,7 +730,7 @@ class FlashNextEngine:
             points = markers(prompt) if markers is not None else []
         stops = [p for p in points if cached + MIN_GAP <= p < end]
         def keep(p, snap, tail):
-            self._remember(list(prompt[:p]), {"state": snap, "tail": tail})
+            self._remember(list(prompt[:p]), {"state": snap, "tail": tail}, salt)
         if vision is not None:
             # image prompts prefill eagerly with no kept snapshot: the captured graphs know no image positions
             first = prefill(self.e, prompt, sampling, constraint=constraint, probabilities=probabilities, vision=vision)
@@ -713,7 +738,7 @@ class FlashNextEngine:
             first = prefill(self.e, prompt, sampling, resume=hit[1] if hit else None, constraint=constraint,
                             probabilities=probabilities, keep_at=end, stops=stops, keep=keep)
             # the state one token before the prompt's end, so the same prompt or a next turn resumes from it
-            self._remember(list(prompt[:end]), self.e.kept)
+            self._remember(list(prompt[:end]), self.e.kept, salt)
         torch.cuda.synchronize()
         stats: dict[str, Any] = {"prefill_s": round(time.perf_counter() - t0, 4), "cached": len(hit[0]) if hit else 0,
                                  "drafts": True}
@@ -729,7 +754,7 @@ class FlashNextEngine:
                              copies=copies, spec=getattr(self, "spec", None),
                              keep_end=getattr(self, "end_anchor", False) and vision is None)
             if getattr(res, "end", None) is not None:     # the reply's end: a next turn that sends it back resumes
-                self._remember(list(prompt) + list(res.committed), res.end)
+                self._remember(list(prompt) + list(res.committed), res.end, salt)
             stats.update(drafted=res.drafted, accepted=res.accepted, min_rows=min(res.widths, default=0))
             if getattr(self, "count_drafters", False):
                 stats["drafters"] = getattr(res, "drafters", {})
@@ -756,8 +781,9 @@ class FlashNextEngine:
     def generate(self, prompt: list[int], max_tokens: int, sampling,
                  on_tokens: Callable[[list[int]], bool | None], draft: bool = True, constraint=None,
                  stop_eos: bool = True, background: bool = False, probabilities=None, *, vision=None,
-                 splice=None, transient: bool = False) -> dict[str, Any]:
+                 splice=None, transient: bool = False, cache_salt: str | None = None) -> dict[str, Any]:
         """``draft=False``: one token a round, no MTP drafts; ``background``: last, yielding lanes to waiting ones;
+        ``cache_salt``: the request resumes and keeps prompt states only under its salt, none of them on disk;
         ``splice`` (only with ``splices``): a gate's cut, applied inside the live stream (``Stream.splice``);
         ``transient``: a one-off that keeps no prompt state, so it pushes no other conversation's state out (the
         concurrent engine only: the one-stream engine's kept states share its one cache, which any prompt overwrites)."""
@@ -773,6 +799,8 @@ class FlashNextEngine:
             raise ValueError("image requests cannot yield a background lane")
         if splice is not None and not self.splices:
             raise ValueError("this engine applies a gate's cut in a new run, not inside the stream")
+        if cache_salt is not None and not self.keeps_salts:
+            raise ValueError("cache_salt: two ranks keep prompt states by their tokens alone")
         if not getattr(self, "drafts_ok", True):         # the load-time self-check found a verify width's bits differ
             draft = False
         if self.scheduler is not None:
@@ -781,20 +809,21 @@ class FlashNextEngine:
             return self.scheduler.submit(list(prompt), max_tokens, sampling, draft, on_tokens, stop_eos=stop_eos,
                                          **grammar, **({"background": True} if background else {}),
                                          **({"transient": True} if transient else {}),
+                                         **({"cache_salt": cache_salt} if cache_salt is not None else {}),
                                          probabilities=probabilities,
                                          **({"vision": vision} if vision is not None else {}))
         idle = getattr(self, "idle", None)
         with idle.busy() if idle is not None else nullcontext():     # idle graph captures wait for the GPU's requests
             return self._generate_one(prompt, max_tokens, sampling, on_tokens, draft, constraint, stop_eos,
-                                      probabilities, vision)
+                                      probabilities, vision, cache_salt)
 
     def _generate_one(self, prompt, max_tokens, sampling, on_tokens, draft, constraint, stop_eos, probabilities,
-                      vision) -> dict[str, Any]:
-        """One request on the one-stream engine (or the two ranks' leader)."""
+                      vision, salt=None) -> dict[str, Any]:
+        """One request on the one-stream engine (or the two ranks' leader); a salted one reads no disk state."""
 
-        hit = self._resume(prompt) if draft and vision is None else None
+        hit = self._resume(prompt, salt) if draft and vision is None else None
         read = None
-        if draft and vision is None and getattr(self, "disk", None) is not None:
+        if draft and vision is None and salt is None and getattr(self, "disk", None) is not None:
             entry = self.disk.find(prompt, len(hit[0]) if hit else 0, lambda e: True)
             if entry is not None:            # a longer prefix on disk than any kept in memory
                 started = time.perf_counter()
@@ -818,7 +847,7 @@ class FlashNextEngine:
             return self._serial(prompt, max_tokens, sampling, on_tokens, constraint, stop_eos,
                                 probabilities=probabilities, vision=encoded)
         stats = self._decode(prompt, max_tokens, sampling, on_tokens, hit, constraint, stop_eos,
-                             probabilities=probabilities, points=points, vision=encoded)
+                             probabilities=probabilities, points=points, vision=encoded, salt=salt)
         if read is not None:
             stats.update(disk_tokens=read[0], disk_s=round(read[1], 3))
         return stats

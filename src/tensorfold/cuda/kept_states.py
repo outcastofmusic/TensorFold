@@ -52,6 +52,7 @@ class Kept:
     state: dict                    # Engine.state
     drafter: dict | None           # a drafter's context, None when the prefill fed no drafter
     nbytes: int
+    salt: str | None = None        # the request's cache_salt (its HMAC): only requests with the same salt resume it
 
     def starts(self, prompt: Sequence[int]) -> bool:
         """Whether ``prompt`` strictly extends these ids (one prompt token is always left to prefill)."""
@@ -74,22 +75,23 @@ class Store:
     def held(self) -> int:
         return sum(k.nbytes for k in self.kept)
 
-    def longest(self, prompt: Sequence[int], drafter: bool) -> Kept | None:
-        """The longest kept prefix of ``prompt`` (with a drafter's context when ``drafter``), now the newest entry."""
+    def longest(self, prompt: Sequence[int], drafter: bool, salt: str | None = None) -> Kept | None:
+        """The longest kept prefix of ``prompt`` kept under ``salt`` (with a drafter's context when ``drafter``), now
+        the newest entry. Unsalted requests find only unsalted states (upstream TensorFold #3222)."""
 
-        best = max((k for k in self.kept if k.starts(prompt) and (k.drafter is not None or not drafter)),
-                   key=lambda k: len(k.ids), default=None)
+        best = max((k for k in self.kept if k.salt == salt and k.starts(prompt)
+                    and (k.drafter is not None or not drafter)), key=lambda k: len(k.ids), default=None)
         if best is not None:
             self.kept = [k for k in self.kept if k is not best] + [best]
         return best
 
-    def add(self, ids: Sequence[int], state: dict, drafter: dict | None) -> None:
-        """Keep a state, newest last; past the caps a superseded entry goes first, else the oldest."""
+    def add(self, ids: Sequence[int], state: dict, drafter: dict | None, salt: str | None = None) -> None:
+        """Keep a state under ``salt``, newest last; past the caps a superseded entry goes first, else the oldest."""
 
-        entry = Kept(tuple(int(t) for t in ids), state, drafter, tensor_bytes(state) + tensor_bytes(drafter))
+        entry = Kept(tuple(int(t) for t in ids), state, drafter, tensor_bytes(state) + tensor_bytes(drafter), salt)
         if not self.on or entry.nbytes > self.budget:
             return
-        self.kept = [k for k in self.kept if k.ids != entry.ids] + [entry]
+        self.kept = [k for k in self.kept if k.ids != entry.ids or k.salt != salt] + [entry]
         while len(self.kept) > self.entries or self.held > self.budget:
             self.kept.remove(self._superseded() or self.kept[0])
 
@@ -102,7 +104,7 @@ class Store:
 
         for i, k in enumerate(self.kept):
             n = len(k.ids)
-            if any(len(d.ids) > n and d.ids[:n] == k.ids for d in self.kept[i + 1:]) and \
-                    any(len(f.ids) < n and k.ids[:len(f.ids)] == f.ids for f in self.kept):
+            if any(len(d.ids) > n and d.salt == k.salt and d.ids[:n] == k.ids for d in self.kept[i + 1:]) and \
+                    any(len(f.ids) < n and f.salt == k.salt and k.ids[:len(f.ids)] == f.ids for f in self.kept):
                 return k
         return None

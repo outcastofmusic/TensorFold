@@ -144,7 +144,8 @@ class Alone:
             if n > 1:
                 absorb(e, e.buf.streams[:n - 1], rows[:n - 1])
             if st.mtp_len == st.pos - 1:
-                self._remember(list(s.prompt) + list(s.committed), st, st.snapshot(), e.buf.streams[n - 1:n].clone())
+                self._remember(list(s.prompt) + list(s.committed), st, st.snapshot(), e.buf.streams[n - 1:n].clone(),
+                               s.cache_salt)
         s.drafts, s.drafter = [], "mtp"
         room = min(self.depth, s.count - len(s.out) - len(path))
         if s.copies is not None:                         # the copy index sees the round's tokens before the next draft

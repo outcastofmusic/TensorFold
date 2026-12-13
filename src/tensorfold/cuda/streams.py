@@ -31,6 +31,7 @@ class Stream:
     constraint: Any = None                                # the reply's grammar (tensorfold.engine.grammar), or None
     background: bool = False                              # priority "background": after, and yielding to, the rest
     transient: bool = False                               # a one-off: keeps no prompt state, its slot frees at the end
+    cache_salt: str | None = None                         # its kept states resume only requests with the same salt
     probabilities: Any = None
     carry: dict | None = None                             # the stats of the stream this one continues
     owed: list[int] = field(default_factory=list)         # a replay's tokens sent before it gave way: checked, not resent
@@ -109,6 +110,7 @@ class Stream:
 
         return Stream(self.prompt, self.count, self.sampling, draft=self.draft, stop_eos=self.stop_eos, emit=self.emit,
                       background=self.background, transient=self.transient, probabilities=self.probabilities,
+                      cache_salt=self.cache_salt,
                       carry=self.stats(), owed=[*self.out, *self.owed])
 
 

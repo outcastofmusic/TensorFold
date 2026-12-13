@@ -11,7 +11,7 @@ def _decoder():
     root = Path(__file__).resolve().parents[1] / "src/tensorfold/families/qwen4_exp/cuda"
     plan = ast.parse((root / "prompt_plan.py").read_text())
     source = ast.parse((root / "multi_fill.py").read_text())
-    methods = {"_pass_rows", "_pieces", "_timed", "_pass"}
+    methods = {"_pass_rows", "_pieces", "_timed", "_pass", "_scored"}
     nodes = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
     nodes.extend(node for node in plan.body if isinstance(node, ast.FunctionDef) and node.name in ("pass_limit",
                                                                                                 "piece_rows"))
