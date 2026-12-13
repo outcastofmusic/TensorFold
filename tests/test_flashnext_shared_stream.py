@@ -116,7 +116,7 @@ def fakes(monkeypatch):
     monkeypatch.setattr(shared_stream, "side", lambda device, prompt_pass:
                         Side() if shared_stream.applies(prompt_pass) else None)
     monkeypatch.setattr(moe_mod, "router", lambda *a: log.put("router"))
-    monkeypatch.setattr(moe_mod, "select", lambda *a: log.put("select"))
+    monkeypatch.setattr(moe_mod, "select", lambda *a, **kw: log.put("select"))
     monkeypatch.setattr(nvfp4_moe.nvx, "gate_up", lambda *a, **k: log.put("gate_up"))
     monkeypatch.setattr(nvfp4_moe.nvx, "down", lambda *a, **k: log.put("down"))
     monkeypatch.setattr(nvfp4_moe, "_shared", shared)

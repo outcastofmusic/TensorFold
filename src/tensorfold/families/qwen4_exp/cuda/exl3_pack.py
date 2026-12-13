@@ -32,7 +32,8 @@ def admission(geometry):
 
     from .exl3_mm import current, moe_window
 
-    return lambda text: with_fixed(geometry(text), exl3_indexed_scratch(text, moe_window(), current().prompt_rows))
+    return lambda text: with_fixed(geometry(text), exl3_indexed_scratch(
+        text, moe_window(int(text.get("num_experts_per_tok", 1)) + 1), current().prompt_rows))
 
 
 class Pack:

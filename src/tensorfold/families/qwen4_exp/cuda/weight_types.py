@@ -39,6 +39,60 @@ def indexer_shape(text_config: dict[str, Any]) -> tuple[int, int]:
     return int(text_config.get("indexer_n_heads", 4)), int(text_config.get("indexer_head_dim", 128))
 
 
+TOPK_ENV, TOPK_SCALE_ENV = "TENSORFOLD_MOE_TOPK", "TENSORFOLD_MOE_TOPK_SCALE"
+TOPK_SCALES = ("renorm", "token_alpha")
+MOST_SLOTS = 32          # the EXL3 kernels pack a pick's slot into 5 bits and down_combine holds 32 slots a row
+
+
+def routed_topk(trained: int, experts: int) -> tuple[int, int]:
+    """(experts a token routes to, experts whose gate mass its weights divide by) under TENSORFOLD_MOE_TOPK and
+    TENSORFOLD_MOE_TOPK_SCALE; both unset: (``trained``, ``trained``), the checkpoint's routing.
+
+    TENSORFOLD_MOE_TOPK overrides num_experts_per_tok: 1 to ``experts``, at most MOST_SLOTS - 1 (the shared expert
+    takes a slot). TENSORFOLD_MOE_TOPK_SCALE picks the weights of the k picks, p the router's softmax:
+      renorm       (default) p_i / sum of the k picks' p, the checkpoint's own rule at any k
+      token_alpha  p_i / sum of the top ``trained`` experts' p: the renormalized weight times Eq. 4's alpha of "Watch
+                   Your Norms" (arXiv:2612.13386; SGLang PR 57197, --moe-topk-norm-calibration token_alpha). With
+                   k > ``trained`` the top ``trained`` keep their k = ``trained`` weights bit for bit and the picks
+                   past them add on the same scale, so the k weights sum to more than 1. With k < ``trained`` the
+                   divisor still spans the top ``trained``, the paper's own case.
+    A value outside these raises before any weight is read."""
+
+    import os
+
+    from tensorfold.env_flags import choice
+
+    rule = choice(TOPK_SCALE_ENV, TOPK_SCALES, "renorm")
+    value = os.environ.get(TOPK_ENV, "").strip()
+    if not value:
+        return trained, trained
+    most = min(experts, MOST_SLOTS - 1)
+    if not value.isdecimal() or not 1 <= int(value) <= most:
+        raise ValueError(f"{TOPK_ENV}: experts a token, 1 to {most}, not {value!r}")
+    k = int(value)
+    return k, k if rule == "renorm" else trained
+
+
+def weight_k(cfg: Any) -> int:
+    """The top experts whose gate mass the routed weights divide by: ``cfg.norm_k``, or ``cfg.top_k`` when unset (0)
+    or absent (the tests' stand-in configs)."""
+
+    return getattr(cfg, "norm_k", 0) or cfg.top_k
+
+
+def served_text(text: dict[str, Any]) -> dict[str, Any]:
+    """A config.json text config with num_experts_per_tok as served (``routed_topk``), for the memory estimates; the
+    text itself while TENSORFOLD_MOE_TOPK is unset."""
+
+    import os
+
+    if not os.environ.get(TOPK_ENV, "").strip():
+        return text
+    trained = int(text["num_experts_per_tok"])
+    k, _ = routed_topk(trained, int(text["num_experts"]))
+    return text if k == trained else {**text, "num_experts_per_tok": k}
+
+
 @dataclass
 class Config:
     hidden: int
@@ -82,6 +136,9 @@ class Config:
     quant: str = "mlx"                 # "mlx" (affine 4-bit everywhere) or "modelopt" (NVFP4 routed experts)
     mrope_section: tuple[int, int, int] = (11, 11, 10)   # interleaved t/h/w rotary pairs
     nvfp4_group: int = 16              # the NVFP4 block size (the checkpoint's config_groups weights.group_size)
+    # the picks whose gate mass the routed weights divide by (``routed_topk``); 0: all ``top_k`` of them
+    norm_k: int = 0
+    trained_top_k: int = 0             # the checkpoint's num_experts_per_tok (0: ``top_k``)
 
     @classmethod
     def read(cls, model_dir: str | Path) -> "Config":
@@ -97,6 +154,7 @@ class Config:
         groups = quant.get("config_groups") or {}
         group = int(((groups.get("group_0") or {}).get("weights") or {}).get("group_size", 16))
         index_heads, index_dim = indexer_shape(t)
+        top_k, norm_k = routed_topk(int(t["num_experts_per_tok"]), int(t["num_experts"]))
         return cls(
             hidden=int(t["hidden_size"]), layers=int(t["num_hidden_layers"]),
             layer_types=["linear" if k == "linear_attention" else "attention" for k in t["layer_types"]],
@@ -106,7 +164,8 @@ class Config:
             nk=int(t["linear_num_key_heads"]), nv=int(t["linear_num_value_heads"]),
             dk=int(t["linear_key_head_dim"]), dv=int(t["linear_value_head_dim"]),
             conv_kernel=int(t["linear_conv_kernel_dim"]), experts=int(t["num_experts"]),
-            top_k=int(t["num_experts_per_tok"]), moe_width=int(t["moe_intermediate_size"]),
+            top_k=top_k, norm_k=norm_k, trained_top_k=int(t["num_experts_per_tok"]),
+            moe_width=int(t["moe_intermediate_size"]),
             shared_width=int(t["shared_expert_intermediate_size"]), streams=int(t.get("hc_count", 4)),
             low=int(t.get("hc_lowrank", 320)), index_heads=index_heads,
             index_dim=index_dim, index_budget=int(t.get("indexer_budget", 2048)),

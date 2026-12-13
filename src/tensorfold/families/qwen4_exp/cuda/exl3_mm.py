@@ -64,8 +64,11 @@ def current() -> Switches:
     return _current
 
 
-def moe_window() -> int:
-    """Most rows a prompt's routed-expert call takes: the chunk's, at most MOE_MOST_ROWS.
+def moe_window(slots: int = 0) -> int:
+    """Most rows a prompt's routed-expert call takes: the chunk's, at most MOE_MOST_ROWS, and with ``slots`` (a row's
+    routed experts plus the shared one) at most the rows whose picks group_scan_kernel ranks, rounded down to 64. The
+    checkpoints' 9 and 11 slots leave 4,096; TENSORFOLD_MOE_TOPK=16 (17 slots) takes 3,840, where group_kernel would
+    need 4,096 x 17 picks of shared memory.
 
     One call of all a chunk's rows, where calls of 1,024 rows (exl3_pack.MOE_WINDOW) each read every expert's
     trellis (served 8k prefill 1.085x, 19 Oct; TF_FLASHNEXT_MOE_CHUNK turned it off until 25 Oct). The 8,192-token
@@ -74,7 +77,8 @@ def moe_window() -> int:
     so the second group's weights can come from L2. Rows never depend on the window, so the bytes are the same. The
     routed scratch doubles: 478 to 955 MB at Flash Next's shape and 1,024-row windows."""
 
-    return min(_current.prompt_rows, MOE_MOST_ROWS)
+    most = min(_current.prompt_rows, MOE_MOST_ROWS)
+    return min(most, x3experts.SCAN_PICKS // slots // 64 * 64) if slots else most
 
 
 class Scratch:
@@ -90,7 +94,8 @@ class Scratch:
 
     def allocate(self, device, *, experts: x3experts.Exl3RoutedExperts, rows: int, ple_words: int, ple_heads: int,
                  ple_dim: int) -> None:
-        """Size the buffers for the model's matrices, routed windows of ``moe_window()`` rows, n-gram rows for ``rows``."""
+        """Size the buffers for the model's matrices, routed windows of ``moe_window(slots)`` rows, n-gram rows for
+        ``rows``."""
 
         xh = z = tmp = part = 1
         for u in self.users:
@@ -106,7 +111,7 @@ class Scratch:
         self.z = torch.empty((z,), dtype=torch.float32, device=device)
         self.tmp = torch.empty((tmp,), dtype=torch.bfloat16, device=device)
         self.part = torch.empty((part,), dtype=torch.float32, device=device)
-        self.moe = x3experts.Scratch(experts, moe_window(), self.slots, device=device)
+        self.moe = x3experts.Scratch(experts, moe_window(self.slots), self.slots, device=device)
         if ple_words:
             pin = torch.cuda.is_available()
             self.ple_host = torch.zeros((rows * ple_heads, ple_words), dtype=torch.int16, pin_memory=pin)

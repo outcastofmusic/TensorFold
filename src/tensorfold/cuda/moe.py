@@ -57,8 +57,11 @@ def router(x: torch.Tensor, rows: torch.Tensor, out: torch.Tensor | None = None)
 
 @triton.jit
 def _topk_rows(L, PICK, WTS, NE: tl.constexpr, NL: tl.constexpr, TOPK: tl.constexpr, SLOTS: tl.constexpr,
-               BLOCK: tl.constexpr, SLOTP: tl.constexpr):
-    """Program r: row r's TOPK experts by fp32 logit (largest first, the lower id among equal logits), weights exp(l_k - l_0) / sum (fp32, rounded to bf16), then the shared expert (id NE) as slot TOPK with weight bf16(sigmoid(bf16(shared gate logit)))."""
+               BLOCK: tl.constexpr, SLOTP: tl.constexpr, KNORM: tl.constexpr, RANKS: tl.constexpr):
+    """Program r: row r's TOPK experts by fp32 logit (largest first, the lower id among equal logits), weights exp(l_k - l_0) / sum (fp32, rounded to bf16), then the shared expert (id NE) as slot TOPK with weight bf16(sigmoid(bf16(shared gate logit))).
+
+    The sum spans the top KNORM experts (RANKS = max(TOPK, KNORM) ranked), summed in rank order like TOPK's. With
+    KNORM == TOPK it is the plain renormalization. With KNORM < TOPK the first KNORM weights keep k = KNORM's bits."""
 
     r = tl.program_id(0)
     ar = tl.arange(0, BLOCK)
@@ -68,13 +71,15 @@ def _topk_rows(L, PICK, WTS, NE: tl.constexpr, NL: tl.constexpr, TOPK: tl.conste
     total = 0.0
     picks = tl.zeros((SLOTP,), dtype=tl.int32)
     exs = tl.zeros((SLOTP,), dtype=tl.float32)
-    for k in tl.static_range(TOPK):
+    for k in tl.static_range(RANKS):
         m = tl.max(v, axis=0)
         idx = tl.min(tl.where(v == m, ar, BLOCK), axis=0)
         ex = tl.exp(m - top)
-        picks = tl.where(ak == k, idx, picks)
-        exs = tl.where(ak == k, ex, exs)
-        total += ex
+        if k < TOPK:
+            picks = tl.where(ak == k, idx, picks)
+            exs = tl.where(ak == k, ex, exs)
+        if k < KNORM:
+            total += ex
         v = tl.where(ar == idx, float("-inf"), v)
     w = (exs / total).to(tl.bfloat16).to(tl.float32)
     sg = tl.load(L + r * NL + NE).to(tl.bfloat16).to(tl.float32)
@@ -100,29 +105,34 @@ class MoEBuffers:
                              device=device)
 
 
-def select_rows(logits: torch.Tensor, buf: MoEBuffers, top_k: int, experts: int) -> None:
-    """Each row's experts and weights, rows in parallel (buf.pick, buf.wts); EXL3 experts group themselves in their kernel."""
+def select_rows(logits: torch.Tensor, buf: MoEBuffers, top_k: int, experts: int,
+                norm_k: int | None = None) -> None:
+    """Each row's experts and weights, rows in parallel (buf.pick, buf.wts); EXL3 experts group themselves in their kernel.
+
+    ``norm_k`` (None: ``top_k``): the top experts whose gate mass the weights divide by, ``_topk_rows``' KNORM."""
 
     rows = logits.shape[0]
+    knorm = top_k if norm_k is None else int(norm_k)
     _topk_rows[(rows,)](logits, buf.pick, buf.wts, NE=experts, NL=logits.shape[1], TOPK=top_k, SLOTS=top_k + 1,
-                        BLOCK=triton.next_power_of_2(experts + 1), SLOTP=triton.next_power_of_2(top_k + 1), num_warps=4)
+                        BLOCK=triton.next_power_of_2(experts + 1), SLOTP=triton.next_power_of_2(top_k + 1),
+                        KNORM=knorm, RANKS=max(top_k, knorm), num_warps=4)
 
 
 def select(logits: torch.Tensor, buf: MoEBuffers, top_k: int, experts: int,
-           tile: int = grouped.PREFILL_TILE) -> None:
+           tile: int = grouped.PREFILL_TILE, norm_k: int | None = None) -> None:
     """Each row's experts and weights (rows in parallel), then the pairs grouped by expert, ``tile`` a prompt's item."""
 
-    select_rows(logits, buf, top_k, experts)
+    select_rows(logits, buf, top_k, experts, norm_k)
     grouped.route(buf.pick[:logits.shape[0]], buf.plan, tile)
 
 
 def moe(x: torch.Tensor, router_rows: torch.Tensor, ex: grouped.Experts, buf: MoEBuffers, top_k: int,
-        experts: int) -> MoEBuffers:
+        experts: int, norm_k: int | None = None) -> MoEBuffers:
     """Route x [R, D] and run its experts into buf.y [R, k + 1, D] (bf16 in prefill); slot k is the shared expert."""
 
     rows = x.shape[0]
     router(x, router_rows, buf.logits[:rows])
-    select(buf.logits[:rows], buf, top_k, experts)
+    select(buf.logits[:rows], buf, top_k, experts, norm_k=norm_k)
     grouped.gate_up(x, ex, buf.plan, buf.act.view(-1, ex.width), rows)
     grouped.down(buf.act.view(-1, ex.width), ex, buf.plan, buf.y.view(-1, ex.dims), rows)
     return buf
