@@ -283,8 +283,13 @@ qwen_fp4() {
 # head, FP8 n-gram table, the BF16 1207 MTP head. Its tokenizer and template come from tokenizer-compat/. Opt-in swap
 # target until the W1 gates and the TrueScore pair decide (playbook 11.9). bf16 KV: on Qwen4 int8 KV costs teacher-forced
 # KL 0.036/0.171/0.027 against Flash Next's 0.003/0.048/0.0005, and the weights take 29 GB (tf-runs/qwen4-1211 W1b)
+# Defaults since 13 Dec (user): C1 (RadixArk's NVFP4 experts with FP8 1x64 dense, tools/qwen4_requant.py) at 16 routed
+# experts a token, weights over the top 8's gate mass. Against 8 experts it scores assistant 58.0 vs 45.8, +12.1
+# [+4.0, +20.5], p 0.001, coding +4.1 [-1.3, +9.7], and costs 15% serial and 25-30% drafted decode (tf-runs/qwen4-1211/
+# topk16). TOPK=8 restores the checkpoint's routing; a TF_ENV entry for the same key comes later and wins
 qwen4_35b() {
-    QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark}" VISION=0 KV="${KV:-bf16}" qwen qwen4-35b-a3b
+    TF_ENV="TENSORFOLD_MOE_TOPK=${TOPK:-16} TENSORFOLD_MOE_TOPK_SCALE=${TOPK_SCALE:-token_alpha} ${TF_ENV:-}" \
+    QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark-c1}" VISION=0 KV="${KV:-bf16}" qwen qwen4-35b-a3b
 }
 
 # The dense 27B: EXL3 3.00bpw puts out 103 tok/s against NVIDIA's NVFP4 at 86 (one stream, six prompt kinds, greedy and
