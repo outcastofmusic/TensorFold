@@ -18,7 +18,7 @@ def _ext():
     from tensorfold.cuda.build import MIN_CAPABILITY, load
 
     here = Path(__file__).parent
-    return load(name="tensorfold_nvfp4_v5", sources=[str(here / "qmmf.cpp"), str(here / "qmmf.cu"),
+    return load(name="tensorfold_nvfp4_v6", sources=[str(here / "qmmf.cpp"), str(here / "qmmf.cu"),
                                                       str(here / "experts.cu")], need=MIN_CAPABILITY,
                 extra_include_paths=[str(here)], extra_cuda_cflags=["-O3"], verbose=False)
 
@@ -463,10 +463,43 @@ class Concat:
 
 
 FUSED_ROWS = int(__import__("os").environ.get("TF_QMMF_FUSED_ROWS", "256"))   # rows from which slices meet in a block
+TILE_ENV = "TENSORFOLD_QMMF_TILE"
+TILES = {1: "128x64 on 8 warps", 2: "128x128 on 8 (64x32 a warp)", 3: "128x128 on 8 (32x64 a warp)",
+         4: "64x128 on 4", 5: "128x64 on 8 (32x32 a warp)", 6: "128x128 on 16"}
+
+
+def tile_from(value: str) -> tuple[int, int]:
+    """TENSORFOLD_QMMF_TILE: unset, empty or 0 keeps block FP8's 64x64 prompt tile on four warps; ``T`` picks tile T
+    of ``TILES`` (``qmmf.cu`` ``by_tile``) for prompt rows (FUSED_ROWS on), and ``T,F`` picks T for one-slice shapes
+    and F for shapes that split K (the block then holds every slice's sum, and more registers). 0 in either place
+    keeps today's tile there. Tiles only regroup which rows and columns a block holds: each output keeps its mma chain
+    per 64 inputs, its fma by the block scale and its slice adds, so the bytes stay the same. Anything else stops the
+    start."""
+
+    value = value.strip()
+    parts = [p.strip() for p in value.split(",")] if value else ["0"]
+    if len(parts) > 2 or not all(p.isdecimal() and (int(p) == 0 or int(p) in TILES) for p in parts):
+        raise ValueError(f"{TILE_ENV}: 0, T or T,F with T and F in 0 or {sorted(TILES)}, not {value!r}")
+    return int(parts[0]), int(parts[-1])
+
+
+TILE = tile_from(__import__("os").environ.get(TILE_ENV, ""))   # read once at import
+
+
+def prompt_bm(mode: int, m: int, sk: int, tile: tuple[int, int] | None = None) -> int:
+    """``qmmf``'s bm for m rows: a block FP8 prompt on a wider tile (-tile), each block summing its tile's slices
+    (0), or the 16/32/64-row lane tiles (``qmm.bucket``)."""
+
+    from tensorfold.cuda.kernels import qmm
+
+    pick = (TILE if tile is None else tile)[0 if sk == 1 else 1]
+    if pick and mode == FP8G and m >= FUSED_ROWS:
+        return -pick
+    return 0 if sk > 1 and m >= FUSED_ROWS else qmm.bucket(m)
 
 
 def _matmul(mode: int, w: torch.Tensor, bs: torch.Tensor | None, scale: float, n: int, k: int, npad: int,
-            x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
+            x: torch.Tensor, out: torch.Tensor | None, tile: tuple[int, int] | None = None) -> torch.Tensor:
     """x (M, K) bf16 -> (M, n) bf16; K slices from the shape alone, so a row's bits never depend on M."""
 
     from tensorfold.cuda.kernels import qmm
@@ -478,9 +511,9 @@ def _matmul(mode: int, w: torch.Tensor, bs: torch.Tensor | None, scale: float, n
         torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     sk = qmm.split_k(n, k)
     part = torch.empty((sk, m, n), dtype=torch.float32, device=x.device) if sk > 8 else None
-    # prompt rows: each block sums its tile's slices itself (bm 0), the cluster's order without the cluster
-    bm = 0 if sk > 1 and m >= FUSED_ROWS else qmm.bucket(m)
-    _ext().qmmf(x, w, bs, scale, y, part if bm else None, mode, n, sk, npad, bm, False)
+    # prompt rows: each block sums its tile's slices itself (bm 0 or a wider tile), the cluster's order without it
+    bm = prompt_bm(mode, m, sk, tile)
+    _ext().qmmf(x, w, bs, scale, y, part if bm > 0 else None, mode, n, sk, npad, bm, False)
     if out is not None and y is not out:
         out.copy_(y)
     return y

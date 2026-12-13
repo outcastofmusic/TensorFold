@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
         float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
         int group) {
     using T = Tile<MODE, BM, BN, WM, WN, STAGES>;
-    static_assert(BN == 64, "a block reads one 64-column tile of words and scales");
+    static_assert(BN % 64 == 0 && (BN == 64 || !CLUSTER), "a block reads whole 64-column tiles of words and scales");
     extern __shared__ __align__(128) unsigned char buf[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp / WN, wn = warp % WN;
@@ -87,12 +87,17 @@ __global__ void __launch_bounds__(WM * WN * 32) qmmf_kernel(
         constexpr int TILE_BYTES = MODE == FP4 ? 64 * GS / 2 : 64 * GS;
         for (int c = tid; c < T::W / 16; c += T::THREADS) {
             const int t = c / (TILE_BYTES / 16), off = c % (TILE_BYTES / 16);
-            cp16(pw + c * 16, w + (static_cast<size_t>(n0 / 64 + t) * KG + g) * TILE_BYTES + off * 16);
+            if (BN == 64 || n0 + t * 64 < npad)          // a wide block's last tiles may pass the padded columns
+                cp16(pw + c * 16, w + (static_cast<size_t>(n0 / 64 + t) * KG + g) * TILE_BYTES + off * 16);
         }
-        if constexpr (T::S > 0) {                          // block scales [npad/64][K/64][64][4|2]: one tile's
+        if constexpr (T::S > 0) {                          // block scales [npad/64][K/64][64][4|2]: each tile's,
+            constexpr int PER = T::S / (BN / 64);          // side by side, so a column's sit at col * 4 (or 2)
             unsigned char* ps = pw + T::W;
-            for (int c = tid; c < T::S / 16; c += T::THREADS)
-                cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64) * KG + g) * T::S + c * 16);
+            for (int c = tid; c < T::S / 16; c += T::THREADS) {
+                const int t = c / (PER / 16), off = c % (PER / 16);
+                if (BN == 64 || n0 + t * 64 < npad)
+                    cp16(ps + c * 16, bs + (static_cast<size_t>(n0 / 64 + t) * KG + g) * PER + off * 16);
+            }
         }
     };
 
@@ -332,6 +337,41 @@ void launch(const at::Tensor& x, const at::Tensor& w, const at::Tensor& bs, doub
         M == 1 ? K : static_cast<int>(x.stride(0)), group));
 }
 
+// Wider prompt tiles (``tile`` 1-6, block FP8 only): the same per-output chain as BM 64 x BN 64 on four warps. A
+// block runs every slice of its tile when SK > 1 (FUSE) and writes straight out at one slice, as the 64-row path does.
+template <int MODE, int BM, int BN, int WM, int WN, int STAGES, bool FUSE>
+void launch_tile(const at::Tensor& x, const at::Tensor& w, const at::Tensor& bs, double scale, at::Tensor& out, int N,
+                 int K, int SK, int npad) {
+    using T = Tile<MODE, BM, BN, WM, WN, STAGES>;
+    const int M = x.size(0);
+    auto kernel = qmmf_kernel<MODE, BM, BN, WM, WN, STAGES, false, false, FUSE>;
+    static bool configured = false;
+    if (!configured) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, T::SMEM));
+        configured = true;
+    }
+    const int rows_t = (M + BM - 1) / BM;
+    const int group = std::max(1, std::min(rows_t, static_cast<int>((12LL << 20) / (static_cast<long long>(BM) * K * 2))));
+    kernel<<<rows_t * ((N + BN - 1) / BN), T::THREADS, T::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), reinterpret_cast<const unsigned char*>(w.data_ptr()),
+        bs.defined() ? reinterpret_cast<const uint8_t*>(bs.data_ptr()) : nullptr, static_cast<float>(scale),
+        out.data_ptr(), nullptr, M, N, K, SK, npad, static_cast<int>(x.stride(0)), group);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int MODE, bool FUSE>
+void by_tile(int tile, const at::Tensor& x, const at::Tensor& w, const at::Tensor& bs, double scale, at::Tensor& out,
+             int N, int K, int SK, int npad) {
+    switch (tile) {
+        case 1: launch_tile<MODE, 128, 64, 2, 4, 4, FUSE>(x, w, bs, scale, out, N, K, SK, npad); break;
+        case 2: launch_tile<MODE, 128, 128, 2, 4, 3, FUSE>(x, w, bs, scale, out, N, K, SK, npad); break;
+        case 3: launch_tile<MODE, 128, 128, 4, 2, 3, FUSE>(x, w, bs, scale, out, N, K, SK, npad); break;
+        case 4: launch_tile<MODE, 64, 128, 1, 4, 4, FUSE>(x, w, bs, scale, out, N, K, SK, npad); break;
+        case 5: launch_tile<MODE, 128, 64, 4, 2, 4, FUSE>(x, w, bs, scale, out, N, K, SK, npad); break;
+        default: launch_tile<MODE, 128, 128, 4, 4, 3, FUSE>(x, w, bs, scale, out, N, K, SK, npad); break;
+    }
+}
+
 template <int MODE, bool F32, bool CLUSTER>
 void by_rows(int bm, const at::Tensor& x, const at::Tensor& w, const at::Tensor& bs, double scale, at::Tensor& out,
              const at::Tensor& part, int N, int K, int SK, int npad) {
@@ -358,7 +398,14 @@ void qmmf_cuda(const at::Tensor& x, const at::Tensor& w, const at::Tensor& bs, d
                const at::Tensor& part, int64_t mode, int64_t N, int64_t K, int64_t SK, int64_t npad, int64_t bm,
                bool f32) {
     // slices add in one order via a cluster's shared memory (sm_90 on) or ``part`` and the reduce, or (bm 0, prompt
-    // rows) in one block: the same bits
+    // rows) in one block: the same bits. bm -1 .. -6 (block FP8 prompt rows): ``by_tile``'s wider tiles, same bits.
+    if (bm < 0) {
+        TORCH_CHECK(mode == FP8G && !f32 && bm >= -6 && x.size(0) > 1, "wider prompt tiles: block FP8, bf16 out");
+        const int n = static_cast<int>(N), k = static_cast<int>(K), sk = static_cast<int>(SK);
+        if (SK > 1) by_tile<FP8G, true>(static_cast<int>(-bm), x, w, bs, scale, out, n, k, sk, static_cast<int>(npad));
+        else by_tile<FP8G, false>(static_cast<int>(-bm), x, w, bs, scale, out, n, k, sk, static_cast<int>(npad));
+        return;
+    }
     const bool fused = bm == 0;
     const bool cluster = !fused && SK > 1 && SK <= 8 && !part.defined() &&
                          at::cuda::getCurrentDeviceProperties()->major >= 9;
