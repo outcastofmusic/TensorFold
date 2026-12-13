@@ -64,7 +64,7 @@ def _bf16_ulps(x: torch.Tensor, n: int = 2) -> float:
 
 def _check(w, prompt, rows: PromptProbabilities, prefill_rows: int) -> None:
     got = _values(rows, prompt)
-    teacher = _teacher(w, prompt)
+    teacher = _teacher(w, prompt).cpu()           # got is built from Python floats on the CPU
     want = torch.log_softmax(teacher, -1)[torch.arange(len(prompt) - 1), torch.tensor(prompt[1:])]
     # prompt chunks and decode steps agree to bf16 rounding (test_prefill_tracks_the_decode_path)
     err = float((got - want).abs().mean())
