@@ -35,7 +35,7 @@ def _ext():
 
     here = Path(__file__).parent
     srcs = [str(here / f) for f in ("experts.cpp", "experts.cu", "experts_cb0.cu", "experts_cb1.cu", "experts_cb2.cu")]
-    return load(name="tensorfold_exl3_experts_v8", sources=srcs, extra_cuda_cflags=["-O3", "-lineinfo"],
+    return load(name="tensorfold_exl3_experts_v9", sources=srcs, extra_cuda_cflags=["-O3", "-lineinfo"],
                 verbose=False)
 
 
@@ -193,19 +193,43 @@ def default_config(K: int, N: int, gateup: bool) -> tuple[int, int, int, int]:
 
 
 class Scratch:
-    """Buffers for up to ``rows`` rows of ``slots`` slots; slots whose pick is not a routed expert are left to the caller."""
+    """Buffers for up to ``rows`` rows of ``slots`` slots; slots whose pick is not a routed expert are left to the caller.
 
-    def __init__(self, ex: Exl3RoutedExperts, rows: int, slots: int, cfg_gu=None, cfg_d=None, device="cuda") -> None:
+    ``unstaged_rows`` (default ``rows``) fits the buffers to a prompt window of ``rows`` rows on the staged launches:
+    Z holds the K-split partials of windows up to ``unstaged_rows`` rows (decode) and one total a matrix beyond, and Y
+    shares the storage of the gate and up rows, which no launch reads once gate/up has run. A 2,048-row window of
+    Hy4's experts then takes 709 MB, where today's full layout takes 2.2 GB (``routed`` refuses a window the fitted Z
+    cannot hold). Y is then valid until the next call, and nothing else may write it."""
+
+    def __init__(self, ex: Exl3RoutedExperts, rows: int, slots: int, cfg_gu=None, cfg_d=None, device="cuda",
+                 unstaged_rows: int | None = None) -> None:
         D, I = ex.dims, ex.width
         self.cfg_gu = cfg_gu or default_config(D, I, True)
         self.cfg_d = cfg_d or default_config(I, D, False)
         P = rows * slots
-        self.xg = torch.zeros((P, D), dtype=torch.float16, device=device)
-        self.xu = torch.zeros((P, D), dtype=torch.float16, device=device)
+        fitted = unstaged_rows is not None and unstaged_rows < rows
+        if fitted:
+            gu, dn = plan(self.cfg_gu, self.cfg_d, True)
+            if not (stageable(gu, ex.k2_gu, ex) and stageable(dn, ex.k2_d, ex)):
+                raise ValueError("a fitted scratch needs prompt windows on the staged launches (16-byte trellises, "
+                                 "rates up to 5 bits)")
+            if unstaged_rows > PROMPT_ROWS:
+                raise ValueError(f"unstaged_rows={unstaged_rows}: windows above {PROMPT_ROWS} rows are prompts")
+            # one buffer of the gate and up rows, which Y (fp32, the same bytes) reuses
+            xgu = torch.zeros((2 * P * D,), dtype=torch.float16, device=device)
+            self.xg, self.xu = xgu[:P * D].view(P, D), xgu[P * D:].view(P, D)
+            self.y = xgu.view(torch.float32).view(P, D)
+            self.z = torch.zeros((max(z_floats(self.cfg_gu, self.cfg_d, False, unstaged_rows * slots, D, I, ex),
+                                      z_floats(self.cfg_gu, self.cfg_d, True, P, D, I, ex)),),
+                                 dtype=torch.float32, device=device)
+        else:
+            self.xg = torch.zeros((P, D), dtype=torch.float16, device=device)
+            self.xu = torch.zeros((P, D), dtype=torch.float16, device=device)
+            # gate and up write 2 * splits * P * I partials, down splits * P * D
+            self.z = torch.zeros((max(2 * self.cfg_gu[2] * I, self.cfg_d[2] * D) * P,), dtype=torch.float32,
+                                 device=device)
+            self.y = torch.zeros((P, D), dtype=torch.float32, device=device)
         self.xd = torch.zeros((P, I), dtype=torch.float16, device=device)
-        # gate and up write 2 * splits * P * I partials, down splits * P * D
-        self.z = torch.zeros((max(2 * self.cfg_gu[2] * I, self.cfg_d[2] * D) * P,), dtype=torch.float32, device=device)
-        self.y = torch.zeros((P, D), dtype=torch.float32, device=device)
         maxu = min(P, ex.count)
         self.ids = torch.zeros((maxu,), dtype=torch.int32, device=device)
         self.count = torch.zeros((1,), dtype=torch.int32, device=device)
@@ -218,6 +242,18 @@ class Scratch:
         # the rotating gate/up launch's counters, an (item, matrix); each launch leaves them zero
         self.rot_arrivals = torch.zeros((self.items_buf.numel() * 2,), dtype=torch.int32, device=device)
         self.rows, self.slots, self.count_experts = rows, slots, ex.count
+
+    def nbytes(self) -> int:
+        """Bytes the buffers hold (Y counted once when it shares the gate and up rows' storage)."""
+
+        seen, total = set(), 0
+        for t in vars(self).values():
+            if isinstance(t, torch.Tensor):
+                key = t.untyped_storage().data_ptr()
+                if key not in seen:
+                    seen.add(key)
+                    total += t.untyped_storage().nbytes()
+        return total
 
     def window(self, R: int):
         """(ids, members) sized for R rows: the grids only span what R rows can use."""
@@ -271,15 +307,18 @@ def routed(x: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor | None, ex: Ex
     ``y`` (without ``wts``): a contiguous [R * slots, D] that takes the slots in place of the scratch's: bf16 rounds
     them once, as a copy of the fp32 slots into it would round them; fp32 takes them as they are."""
 
-    ext = _ext()
     D, I, E = ex.dims, ex.width, ex.count
     slots = s.slots
     P = R * slots
     if R > s.rows:
         raise ValueError(f"{R} rows but the scratch holds {s.rows}")
+    many = R > PROMPT_ROWS if prompt is None else bool(prompt)
+    if s.z.numel() < z_floats(s.cfg_gu, s.cfg_d, many, P, D, I, ex):
+        raise ValueError(f"a {'prompt' if many else 'decode'} window of {R} rows needs more split sums than the "
+                         "fitted scratch holds")
+    ext = _ext()
     ids, members = s.window(R)
     pdl = switches.current().pdl
-    many = R > PROMPT_ROWS if prompt is None else bool(prompt)
     gu, dn = plan(s.cfg_gu, s.cfg_d, many)
     # prompt windows only: on decode windows the list cost about 1% decode (GPU 19 Oct, tf-runs/gpu-exl3s2 alone/)
     tile = listed_tile(gu, dn) if group and many else 0
@@ -356,6 +395,16 @@ def rot_fits(x: torch.Tensor) -> bool:
 
     return (x.dtype in (torch.bfloat16, torch.float16) and x.dim() == 2 and x.stride(1) == 1
             and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0)
+
+
+def z_floats(cfg_gu, cfg_d, many: bool, pairs: int, dims: int, width: int, ex: Exl3RoutedExperts) -> int:
+    """The fp32 split sums ``routed``'s two launches write for ``pairs`` picks: K splits a matrix on the unstaged
+    launches, one total a matrix on the staged ones (``stageable``)."""
+
+    gu, dn = plan(cfg_gu, cfg_d, many)
+    splits_gu = 1 if many and stageable(gu, ex.k2_gu, ex) else gu[2]
+    splits_dn = 1 if many and stageable(dn, ex.k2_d, ex) else dn[2]
+    return max(2 * splits_gu * width, splits_dn * dims) * pairs
 
 
 def listed_tile(gu: Launch, dn: Launch) -> int:
