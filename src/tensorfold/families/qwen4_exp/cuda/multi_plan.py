@@ -117,7 +117,7 @@ def round_plan(dec) -> dict:
             p._flush(s)
         solo = s.sid
     result = layout(p)
-    width = pass_limit(p.prefill_rows, True, p.share, p.round_s, p.row_s, PASS_MIN)
+    width = pass_limit(p.prefill_rows, True, p.share, p.round_s, p.row_s, PASS_MIN, getattr(p, "gap_s", 0.0))
     passes, mixed = [], []
     while p.filling:
         mixed.append([[s.sid, a, n] for s, a, n in p._pieces(width)])

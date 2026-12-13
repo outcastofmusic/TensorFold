@@ -10,6 +10,8 @@ IDLE_ROWS = 4096
 # token 12-17% sooner beside 3 decoders on GB10). It narrows only a wider workspace (the EXL3 pack's 4,096 rows, a
 # widened MLX or NVFP4 plan), so no buffer grows. A row's bits do not depend on its pass.
 LIVE_ROWS = 3072
+GAP_ENV = "TENSORFOLD_DECODE_GAP_MS"
+GAP_MS = (100, 30000)   # the budget's bounds
 LONG_PIECE_ENV = "TENSORFOLD_LONG_PIECE_TOKENS"
 LONG_PIECE_TOKENS = 8192   # the threshold the 25 Oct sweep picked
 _long_from = 0          # the installed threshold (use): 0 keeps every idle piece at its buffers' rows
@@ -116,6 +118,22 @@ def fill_gather_s() -> float:
         return 0.0
     if not value.isdecimal() or int(value) > GATHER_MOST_MS:
         raise ValueError(f"{GATHER_ENV}: 0 to {GATHER_MOST_MS} milliseconds, not {value!r}")
+    return int(value) / 1000
+
+
+def decode_gap_s() -> float:
+    """TENSORFOLD_DECODE_GAP_MS (unset, empty or 0: off, the fixed LIVE_ROWS cap): with --parallel, the longest a
+    decoding stream should wait between tokens while prompts fill, in milliseconds (100 to 30,000). A pass beside live
+    streams then takes the rows that the last rounds' timing says fit the budget, from PASS_MIN up to the prompt
+    buffers' rows. SparkModelBench's C4 lane scores 3 x min(1, 2 s / gap); vLLM-ernie caps such passes at 2,048 rows
+    and Flux at a 1,400 ms target. Replies do not change. Anything else stops the start."""
+
+    value = os.environ.get(GAP_ENV, "").strip()
+    if not value or value == "0":
+        return 0.0
+    low, high = GAP_MS
+    if not value.isdecimal() or not low <= int(value) <= high:
+        raise ValueError(f"{GAP_ENV}: 0 (off) or {low:,} to {high:,} milliseconds, not {value!r}")
     return int(value) / 1000
 
 
@@ -280,10 +298,18 @@ def choose(receipt: dict, text: dict, capability: tuple[int, int], *, world: int
 
 
 def pass_limit(rows: int, live: bool, share: float, round_s: float | None, row_s: float | None,
-               minimum: int = 128) -> int:
-    """A pass beside live replies holds at most LIVE_ROWS; an idle decoder can use its full prompt workspace."""
+               minimum: int = 128, gap_s: float = 0.0) -> int:
+    """A pass beside live replies holds at most LIVE_ROWS; an idle decoder can use its full prompt workspace.
+
+    ``gap_s`` (TENSORFOLD_DECODE_GAP_MS) replaces LIVE_ROWS once a round alone (``round_s``) and a pass row (``row_s``)
+    are timed: the rows whose time, added to a round's, fits the gap, from ``minimum`` to ``rows``. ``row_s`` is a
+    pass's time over its rows, so it carries the pass's fixed cost: a narrower pass prices each row higher, and the
+    width settles where a whole pass fits the gap."""
 
     limit = min(rows, LIVE_ROWS) if live else rows
+    if live and gap_s > 0 and round_s and row_s:
+        fits = int(max(0.0, gap_s - round_s) / row_s) // 64 * 64
+        limit = min(rows, max(minimum, fits))
     if not live or share <= 0 or not round_s or not row_s:
         return limit
     chosen = int(round_s / (share * row_s)) // 64 * 64

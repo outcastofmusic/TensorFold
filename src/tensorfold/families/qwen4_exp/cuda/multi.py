@@ -58,7 +58,12 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
                  stop_eos: bool = True, keep: int = 8, kv_dtype: str = "bf16", prefill_rows: int = PREFILL_ROWS,
                  share: float = SHARE, points=None, graphs: bool = True, vision=None, workspace_bytes: int = 0,
                  copy: bool = True, spec=None, count_drafters: bool = False, end_anchor: bool = False,
-                 copy_rows: int | None = None) -> None:
+                 copy_rows: int | None = None, drafter=None, depths: tuple[tuple[int, int], ...] = (),
+                 gap_s: float = 0.0) -> None:
+        """``drafter`` (DFlash2, one GPU): a stream that drafts alone in its round drafts the block's chain in place of
+        the MTP chain, from its own last committed taps (``dflash2.follow``); the MTP head still absorbs every row.
+        ``depths`` (TENSORFOLD_DRAFT_DEPTHS, ``draft_depths``): an MTP chain's depth by the streams decoding, at most
+        ``depth``. ``gap_s`` (TENSORFOLD_DECODE_GAP_MS): passes beside live streams sized to that gap between tokens."""
         self.link = self.follower = None
         # staircut.py's Speculation: each stream's chain depth and plain rounds (None: the fixed confidence cut)
         self.spec = spec if w.comm is None else None
@@ -79,6 +84,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         self.converged, self.prefill_rows = converges(w), prefill_rows
         # rounds beside a filling prompt size its pass so decoding keeps ``share`` of the pass's time (0: whole passes)
         self.share, self.round_s, self.row_s = share, None, None
+        self.gap_s = float(gap_s)
+        self.depths = tuple((n, min(d, depth)) for n, d in depths)
         self.buf = Buffers(w, rows, capacity, moe_prefill=True)
         self.mbuf = Buffers(w, rows, capacity) if w.mtp is not None else None
         self.pbuf = Buffers(w, prefill_rows + (rows if self.converged else 0), capacity, prefill=True)
@@ -90,6 +97,15 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         self.solo = (solo(w, self.free[0], capacity, depth, self.pbuf, self.copy_rows)
                      if graphs and depth > 0 and self.mbuf is not None else None)
         self.solo_on = self.solo is not None
+        self.drafter = drafter if w.comm is None and depth > 0 and self.mbuf is not None else None
+        self.rings: dict = {}                            # stream id -> its last committed DFlash2 taps (TapRing)
+        self.ring_pool: list = []
+        if self.drafter is not None:                     # before the gate measures what is free
+            from .dflash2 import TapRing, set_taps
+
+            for b in (self.buf, self.pbuf) + ((self.solo.buf,) if self.solo is not None else ()):
+                set_taps(b, self.drafter.tapped, w.cfg.hidden, mean=self.drafter.mean_taps)
+            self.ring_pool = [TapRing(self.drafter.window, self.buf.taps.shape[1], w.device) for _ in range(slots)]
         # a gate's cut inside a live stream (_spliced): its fix rides as drafts, which one GPU's MTP rounds carry
         self.splices = w.comm is None and depth > 0 and self.mbuf is not None
         self.slot_bytes = sum(t.numel() * t.element_size() for t in _tensors(self.free[0]))
@@ -109,6 +125,15 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         self.draft_host = w.draft_ids.cpu().numpy() if w.draft_ids is not None else None
         self.kept: list[tuple[list[int], State, dict, torch.Tensor | None]] = []   # (ids, slot, snapshot, tail)
         self.keep = keep
+
+    def _depth_now(self) -> int:
+        """An MTP chain's most drafts this round: ``depths``'s for the streams decoding, else ``depth``."""
+
+        if not getattr(self, "depths", ()):
+            return self.depth
+        from .draft_depths import depth_for
+
+        return depth_for(self.depths, sum(1 for s in self.streams.values() if not s.done))
 
     def _busy(self) -> set[int]:
         return {id(s.st) for s in [*self.streams.values(), *self.filling]}
@@ -221,6 +246,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             self.memory_gate.ends += 1
             self.streams.pop(newest.sid, None)
             self.held.pop(newest.sid, None)
+            if getattr(self, "rings", None):
+                self._release_ring(newest.sid)
             self._drop_kept(newest.st)
             self._shrink(newest.st, release=True)
             self.free.append(newest.st)
@@ -286,6 +313,7 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
                     if not s.done:
                         self.round()                         # the whole prompt (nothing else decodes), then a round
                     self.streams.pop(s.sid, None)
+                    self._release_ring(s.sid)
                     self._drop_kept(s.st)
                     self._shrink(s.st)
                     if all(f is not s.st for f in self.free):
@@ -293,7 +321,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         finally:
             self.solo_on = self.solo is not None
         if self.solo is not None:                    # last: the graph slot's rows are the ones requests will find
-            self.solo.graphs.warm(self.depth + 1)
+            drafts = min(self.drafter.depth, self.copy_rows - 1) if self.drafter is not None else 0
+            self.solo.graphs.warm(max(self.depth, drafts) + 1)
             self.solo.st.reset(self.w)               # the captures wrote its state
         if self.spec is not None:
             self._price_windows()
@@ -388,6 +417,14 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
                 if s.draft and not s.transient and st.image_positions is None and self.points is not None else []
         s.sid, s.st = self.next_id, st
         self.next_id += 1
+        if getattr(self, "drafter", None) is not None:
+            ring = self.ring_pool.pop() if self.ring_pool else None
+            if ring is None:
+                from .dflash2 import TapRing
+
+                ring = TapRing(self.drafter.window, self.buf.taps.shape[1], self.w.device)
+            ring.total = 0
+            self.rings[s.sid] = ring
         s.prefill_s = time.perf_counter() - t0
         self.fills[s.sid] = [e, mtp, begin, None]
         self.filling.append(s)
@@ -496,6 +533,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         positions0 = [s.st.pos for s in live]
         for s, (_, tokens), (st, a0, a1), rows, (path, end) in zip(live, windows, segs, sampled, paths):
             commit(self.w, st, self.buf, a1 - a0, len(path), at=a0, states=False)
+            if s.sid in getattr(self, "rings", {}):
+                self.rings[s.sid].append(self.buf.taps[a0:a0 + len(path)])
             s.committed.extend(tokens[:len(path)])
             s.counted(len(tokens))
             if s.drafters is not None and len(tokens) > 1:
@@ -638,7 +677,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         for s, _, _ in streams:
             s.drafts, s.drafter = [], "mtp"
         left = {s.sid: s.count - len(s.out) - len(keep) for s, _, keep in streams}
-        room = {sid: min(self.depth, n) for sid, n in left.items()}
+        most = self._depth_now()
+        room = {sid: min(most, n) for sid, n in left.items()}
         todo = [(s, a0, keep) for s, a0, keep in streams if room[s.sid] > 0 and self.mbuf is not None]
         if not todo:
             return
@@ -670,6 +710,10 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         active = [(s, a1 - 1) for s, (_, _, a1) in zip([t[0] for t in todo], segs)]
         if len(copying) == len(active):
             return steps if probs is not None else None
+        if getattr(self, "drafter", None) is not None and probs is None and len(todo) == 1:
+            s, _, keep = todo[0]                         # drafting alone: the block's chain (upstream's lone rounds)
+            self._dflash(s, keep[-1], left[s.sid])
+            return None
         chance: dict[int, float] = {}            # stream id -> the product of its drafts' probabilities (PRODUCT)
         for j in range(self.depth):
             # level one picks for every absorbed stream (the two-rank gather reads them in order); copiers drop out
@@ -703,6 +747,20 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
                 s.st.mtp_drafted += 1
             active = [(s, a0) for (s, _, _), (_, a0, _) in zip(nxt, segs)]
         return steps if probs is not None else None
+
+    def _dflash(self, s: Stream, pending: int, left: int) -> None:
+        """``s``'s next drafts from the DFlash2 block after ``pending`` (its committed rows' taps in its ring)."""
+
+        from .dflash2 import follow
+
+        follow(self.drafter, s.sid, self.rings[s.sid])
+        room = min(left, self.copy_rows - 1)            # a slot's window holds the pending row and the drafts
+        s.drafts, s.drafter = self.drafter.draft(pending, room, s.sampling, s.st.pos + 1), "dflash2"
+
+    def _release_ring(self, sid: int) -> None:
+        ring = self.rings.pop(sid, None)
+        if ring is not None:
+            self.ring_pool.append(ring)
 
     def _mtp(self, segs: list) -> torch.Tensor:
         """An MTP step over every drafting stream, its attention one launch a kernel for all of them."""
@@ -766,6 +824,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             if getattr(self, "spec", None) is not None:      # (host tests run this method on a bare instance)
                 self.traces.pop(s.sid, None)
             self.streams.pop(s.sid, None)
+            if getattr(self, "rings", None):
+                self._release_ring(s.sid)
             if not any(k[1] is s.st for k in self.kept) and all(f is not s.st for f in self.free):
                 self._shrink(s.st)
                 self.free.append(s.st)
@@ -780,6 +840,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             self.held.pop(s.sid, None)
             if getattr(self, "spec", None) is not None:      # (host tests run this method on a bare instance)
                 self.traces.pop(s.sid, None)
+            if getattr(self, "rings", None):
+                self._release_ring(s.sid)
             self._drop_kept(s.st)
             self._shrink(s.st)
             self.free.append(s.st)

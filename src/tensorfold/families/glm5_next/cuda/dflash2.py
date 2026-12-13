@@ -398,12 +398,26 @@ class Drafter:
             self.context_end += n
 
     # -- drafts -------------------------------------------------------------------------------------------------
+    def _embed_block(self, x: torch.Tensor) -> None:
+        """The block's rows [pending, mask ...] from the target's embedding (another family's drafter overrides)."""
+
+        glue.embed(self.ids, self.w.embed, self.D, 1, x)
+
+    def _top(self, h: torch.Tensor, hs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The target head's top_k logits of each normed block row and their global ids (int32)."""
+
+        head = self.w.draft_head if self.w.draft_head is not None else self.w.head
+        logits = (_mm(h, head, hs) if self.head_scratch is None
+                  else packed_mod.matmul(head, h.contiguous(), self.head_out, self.head_scratch))
+        vals, local = torch.topk(logits.float(), self.top_k, dim=-1)
+        return vals, (local + self.w.vocab_offset).to(torch.int32)
+
     def _block_compute(self) -> None:
         """Run [pending, mask x (block - 1)] at the committed length and merge candidates over both ranks' vocabulary halves."""
 
         n = self.block
         x = torch.empty((n, self.D), dtype=torch.bfloat16, device=self.dev)
-        glue.embed(self.ids, self.w.embed, self.D, 1, x)
+        self._embed_block(x)
         if self.mask_row is not None:
             x[1:] = self.mask_row
         cos, sin = self._rotary(n)
@@ -411,11 +425,7 @@ class Drafter:
         for i in range(len(self.layers)):
             x = self._layer(i, x, cos, sin, idx)
         h, hs = self._norm(x[1:], self.norm)
-        head = self.w.draft_head if self.w.draft_head is not None else self.w.head
-        logits = (_mm(h, head, hs) if self.head_scratch is None
-                  else packed_mod.matmul(head, h.contiguous(), self.head_out, self.head_scratch))
-        vals, local = torch.topk(logits.float(), self.top_k, dim=-1)
-        gids = (local + self.w.vocab_offset).to(torch.int32)
+        vals, gids = self._top(h, hs)
         packed = torch.cat([vals, gids.view(torch.float32)], dim=1).contiguous()
         if self.world > 1 and self.w.comm is not None:
             got = torch.empty((self.world * packed.numel(),), dtype=torch.float32, device=self.dev)
@@ -521,14 +531,17 @@ class Drafter:
         self._launch(pending)
         self.ahead = (pending, self.context_end)
 
-    def propose(self, pending: int, depth: int, sampling: Sampling | None, confidence: float = 0.0) -> list[int]:
-        """Up to ``depth`` drafts for the positions after the pending token (which sits at context_end)."""
+    def propose(self, pending: int, depth: int, sampling: Sampling | None, confidence: float = 0.0,
+                first: int | None = None) -> list[int]:
+        """Up to ``depth`` drafts for the positions after the pending token (which sits at context_end); ``first``:
+        the first draft's position in the reply, where the drafter counts its own (the keyed noise reads it)."""
 
         depth = min(depth, self.block - 1)
         if depth < 1 or self.context_end == 0:
             return []
         tokens, values, proj = self.candidates(pending, depth)
-        return self.chain(tokens, values, proj, pending, self.context_end + 1, sampling, confidence)
+        return self.chain(tokens, values, proj, pending, self.context_end + 1 if first is None else first, sampling,
+                          confidence)
 
 
 def tree_probe(probe: list, drafts: list[int], sampled: list[int], keep: int) -> None:
