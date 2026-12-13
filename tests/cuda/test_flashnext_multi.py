@@ -260,7 +260,7 @@ def test_a_window_and_a_prompt_pass_share_each_layers_experts_and_keep_their_bit
 
     apart = run(False)
     calls, real = [], fwd.moe_block
-    monkeypatch.setattr(fwd, "moe_block", lambda layer, w_, b, R: calls.append(R) or real(layer, w_, b, R))
+    monkeypatch.setattr(fwd, "moe_block", lambda layer, w_, b, R, **kw: calls.append(R) or real(layer, w_, b, R, **kw))
     together = run(True)
     assert calls == [sum(map(len, chains)) + sum(map(len, pieces))] * len(w.layers)
     assert all(torch.equal(x, y) for x, y in zip(together, apart))

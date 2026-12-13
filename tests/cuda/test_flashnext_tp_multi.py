@@ -463,8 +463,8 @@ def test_tp_rank_1_takes_rank_0s_slot_and_resume_point_or_both_refuse_the_admiss
     def tamper(dec):                                          # after rank 1 keeps the first prompt, alter it
         real = dec._remember
 
-        def remember(ids, st, snap, tail):
-            real([*ids[:-1], ids[-1] + 1], st, snap, tail)
+        def remember(ids, st, snap, tail, salt=None):
+            real([*ids[:-1], ids[-1] + 1], st, snap, tail, salt)
         dec._remember = remember
 
     _, _, (resumed, after) = _two_rank_run(ranks, "int8", drive, tamper=tamper)

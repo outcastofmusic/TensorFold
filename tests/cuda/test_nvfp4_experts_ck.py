@@ -20,6 +20,7 @@ from tensorfold.cuda import experts as grouped  # noqa: E402
 from tensorfold.cuda import moe as moe_mod  # noqa: E402
 from tensorfold.cuda.nvfp4 import experts as nvx  # noqa: E402
 from tensorfold.cuda.nvfp4 import experts_ck as ck  # noqa: E402
+import nvfp4_ck_ref as ref
 from tensorfold.families.qwen4_exp.cuda import nvfp4_moe  # noqa: E402
 
 E, D, NI, TOP = 256, 2048, 512, 8
@@ -40,8 +41,7 @@ def layer():
         return (torch.randn((E, n, k), generator=g, device=DEV) * 0.02).to(torch.bfloat16)
 
     gate, up, down = (nvx.quantize(weights(NI, D)), nvx.quantize(weights(NI, D)), nvx.quantize(weights(D, NI)))
-    spread = lambda base: (base * (0.5 + torch.rand(E, generator=g, device=DEV))).float()  # noqa: E731
-    inputs = (spread(5.0 / 2688), spread(5.0 / 2688), spread(0.05 / 2688))
+    inputs = ref.input_scales(E, g, DEV)          # calibrated: amax / (6 * 448) of what each reads
     shared = tuple((torch.randn(s, generator=g, device=DEV) * 0.02).to(torch.bfloat16)
                    for s in ((NI, D), (NI, D), (D, NI)))
     m = nvfp4_moe.moe4_from_checkpoint(gate, up, down, shared)
@@ -157,7 +157,8 @@ def test_a_layer_stays_near_todays_w4a16_and_its_shared_slot_is_unchanged(layer)
     x = _rows(2048, 7)
     old, new = _moe(layer, x, with_copy=False), _moe(layer, x)
     assert torch.equal(old[:, TOP], new[:, TOP])
-    # NVFP4 activations twice (rows, then the SwiGLU): about 9% relative error each on Gaussian rows
+    # NVFP4 activations twice (rows, then the SwiGLU): 9.6% relative error each on Gaussian rows, 13.5% through the
+    # SwiGLU's product, 0.163-0.165 for the layer in the reference math (nvfp4_ck_ref, test_nvfp4_experts_ck's CPU case)
     assert _relative(new[:, :TOP].float(), old[:, :TOP].float()) < 0.2
 
 
@@ -187,7 +188,7 @@ def test_a_16384_row_piece_buffer_takes_the_path_as_serving_calls_it(layer, rows
     for copy in (False, True):
         buf = moe_mod.MoEBuffers(16384, CFG, DEV, prefill=True)
         m = layer.moe if copy else nvfp4_moe.MoE4(layer.moe.routed_experts, layer.moe.shared)
-        assert nvfp4_moe.moe(x, None, layer.router, m, buf, CFG, prompt_pass=True) is None
+        assert nvfp4_moe.moe(x, None, layer.router, m, buf, CFG, prompt_pass=True) is buf
         out[copy] = buf.y[:rows].clone()
         del buf
     old, new = out[False], out[True]
