@@ -9,13 +9,13 @@ from .mtp import mtp_compute, mtp_stage
 
 
 class Graphs:
-    def __init__(self, e, *, max_rows: int = 8) -> None:
+    def __init__(self, e, *, max_rows: int = 8, pool=None) -> None:
         self.e = e
         self.max_rows = max_rows
         self.main: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
         self.mtp: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self.mtp_out: dict[tuple[int, int], torch.Tensor] = {}
-        self.pool = torch.cuda.graph_pool_handle()
+        self.pool = torch.cuda.graph_pool_handle() if pool is None else pool
         self.captures = 0
         self.rows = max_rows                      # the window sizes warm() captured, which idle captures follow
 
