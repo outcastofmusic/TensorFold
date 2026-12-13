@@ -172,7 +172,7 @@ def test_the_prompt_matmul_takes_more_rows_than_a_grid_y_holds(kt: int):
     x = x.to(torch.bfloat16)
     out = torch.empty((rows, layer.n), dtype=torch.bfloat16, device="cuda")
     prefill.matmul(layer, x, out, prefill.Workspace())
-    for at in (0, 32768, 65535 - 8, rows - 17):
+    for at in (0, 32768, 65535 - 16, rows - 17):       # 65,519: 17 rows across grid y's 65,535
         part = torch.empty((17, layer.n), dtype=torch.bfloat16, device="cuda")
         prefill.matmul(layer, x[at:at + 17], part, prefill.Workspace())
         assert torch.equal(out[at:at + 17], part), f"rows {at}..{at + 16}"
