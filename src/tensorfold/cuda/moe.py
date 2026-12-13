@@ -57,11 +57,15 @@ def router(x: torch.Tensor, rows: torch.Tensor, out: torch.Tensor | None = None)
 
 @triton.jit
 def _topk_rows(L, PICK, WTS, NE: tl.constexpr, NL: tl.constexpr, TOPK: tl.constexpr, SLOTS: tl.constexpr,
-               BLOCK: tl.constexpr, SLOTP: tl.constexpr, KNORM: tl.constexpr, RANKS: tl.constexpr):
+               BLOCK: tl.constexpr, SLOTP: tl.constexpr, KNORM: tl.constexpr, RANKS: tl.constexpr,
+               MASS: tl.constexpr = 0.0):
     """Program r: row r's TOPK experts by fp32 logit (largest first, the lower id among equal logits), weights exp(l_k - l_0) / sum (fp32, rounded to bf16), then the shared expert (id NE) as slot TOPK with weight bf16(sigmoid(bf16(shared gate logit))).
 
     The sum spans the top KNORM experts (RANKS = max(TOPK, KNORM) ranked), summed in rank order like TOPK's. With
-    KNORM == TOPK it is the plain renormalization. With KNORM < TOPK the first KNORM weights keep k = KNORM's bits."""
+    KNORM == TOPK it is the plain renormalization. With KNORM < TOPK the first KNORM weights keep k = KNORM's bits.
+
+    MASS > 0 keeps the fewest top picks whose softmax mass over all NE experts reaches MASS. Each later pick takes the
+    row's first expert with weight 0, so it reads no new expert and adds 0; the divisor still spans the top KNORM."""
 
     r = tl.program_id(0)
     ar = tl.arange(0, BLOCK)
@@ -71,13 +75,25 @@ def _topk_rows(L, PICK, WTS, NE: tl.constexpr, NL: tl.constexpr, TOPK: tl.conste
     total = 0.0
     picks = tl.zeros((SLOTP,), dtype=tl.int32)
     exs = tl.zeros((SLOTP,), dtype=tl.float32)
+    if MASS > 0.0:
+        reach = MASS * tl.sum(tl.exp(v - top), axis=0)      # masked lanes are -inf: exp 0
+        held = 0.0
+        first = 0
     for k in tl.static_range(RANKS):
         m = tl.max(v, axis=0)
         idx = tl.min(tl.where(v == m, ar, BLOCK), axis=0)
         ex = tl.exp(m - top)
         if k < TOPK:
-            picks = tl.where(ak == k, idx, picks)
-            exs = tl.where(ak == k, ex, exs)
+            if MASS > 0.0:
+                if k == 0:
+                    first = idx
+                keep = (k == 0) | (held < reach)
+                held += tl.where(keep, ex, 0.0)
+                picks = tl.where(ak == k, tl.where(keep, idx, first), picks)
+                exs = tl.where(ak == k, tl.where(keep, ex, 0.0), exs)
+            else:
+                picks = tl.where(ak == k, idx, picks)
+                exs = tl.where(ak == k, ex, exs)
         if k < KNORM:
             total += ex
         v = tl.where(ar == idx, float("-inf"), v)
@@ -106,33 +122,35 @@ class MoEBuffers:
 
 
 def select_rows(logits: torch.Tensor, buf: MoEBuffers, top_k: int, experts: int,
-                norm_k: int | None = None) -> None:
+                norm_k: int | None = None, mass: float = 0.0) -> None:
     """Each row's experts and weights, rows in parallel (buf.pick, buf.wts); EXL3 experts group themselves in their kernel.
 
-    ``norm_k`` (None: ``top_k``): the top experts whose gate mass the weights divide by, ``_topk_rows``' KNORM."""
+    ``norm_k`` (None: ``top_k``): the top experts whose gate mass the weights divide by, ``_topk_rows``' KNORM.
+    ``mass`` (0: off): ``_topk_rows``' MASS, the softmax mass a row's kept picks reach."""
 
     rows = logits.shape[0]
     knorm = top_k if norm_k is None else int(norm_k)
+    extra = {"MASS": float(mass)} if mass else {}            # unset: the launch and its compiled kernel as before
     _topk_rows[(rows,)](logits, buf.pick, buf.wts, NE=experts, NL=logits.shape[1], TOPK=top_k, SLOTS=top_k + 1,
                         BLOCK=triton.next_power_of_2(experts + 1), SLOTP=triton.next_power_of_2(top_k + 1),
-                        KNORM=knorm, RANKS=max(top_k, knorm), num_warps=4)
+                        KNORM=knorm, RANKS=max(top_k, knorm), num_warps=4, **extra)
 
 
 def select(logits: torch.Tensor, buf: MoEBuffers, top_k: int, experts: int,
-           tile: int = grouped.PREFILL_TILE, norm_k: int | None = None) -> None:
+           tile: int = grouped.PREFILL_TILE, norm_k: int | None = None, mass: float = 0.0) -> None:
     """Each row's experts and weights (rows in parallel), then the pairs grouped by expert, ``tile`` a prompt's item."""
 
-    select_rows(logits, buf, top_k, experts, norm_k)
+    select_rows(logits, buf, top_k, experts, norm_k, mass)
     grouped.route(buf.pick[:logits.shape[0]], buf.plan, tile)
 
 
 def moe(x: torch.Tensor, router_rows: torch.Tensor, ex: grouped.Experts, buf: MoEBuffers, top_k: int,
-        experts: int, norm_k: int | None = None) -> MoEBuffers:
+        experts: int, norm_k: int | None = None, mass: float = 0.0) -> MoEBuffers:
     """Route x [R, D] and run its experts into buf.y [R, k + 1, D] (bf16 in prefill); slot k is the shared expert."""
 
     rows = x.shape[0]
     router(x, router_rows, buf.logits[:rows])
-    select(buf.logits[:rows], buf, top_k, experts, norm_k=norm_k)
+    select(buf.logits[:rows], buf, top_k, experts, norm_k=norm_k, mass=mass)
     grouped.gate_up(x, ex, buf.plan, buf.act.view(-1, ex.width), rows)
     grouped.down(buf.act.view(-1, ex.width), ex, buf.plan, buf.y.view(-1, ex.dims), rows)
     return buf

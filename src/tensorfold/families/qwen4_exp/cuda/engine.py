@@ -237,6 +237,15 @@ class FlashNextEngine:
             if (c.top_k, weight_k(c)) != (c.trained_top_k, c.trained_top_k):
                 print(f"[tensorfold] routed experts: {c.top_k} a token (checkpoint {c.trained_top_k}), weights over "
                       f"the top {weight_k(c)}'s gate mass", flush=True)
+            if c.mtp_top_k or c.decode_top_k or c.topk_mass:
+                mtp_kernel = getattr(getattr(getattr(w.mtp, "layer", None), "moe", None), "experts", None)
+                if w.x3 is not None and (c.decode_top_k or c.mtp_top_k
+                                         and getattr(mtp_kernel, "kernel", "qmm") != "nvfp4"):
+                    raise ValueError("TENSORFOLD_MTP_MOE_TOPK and TENSORFOLD_MOE_TOPK_DECODE need NVFP4 or 4-bit "
+                                     "experts: an EXL3 pack's routed scratch holds the served k's slots only")
+                print(f"[tensorfold] routed experts by call: prompts {c.top_k}, decode {c.decode_top_k or c.top_k}, "
+                      f"MTP layer {c.mtp_top_k or c.decode_top_k or c.top_k}"
+                      + (f", fewest picks reaching softmax mass {c.topk_mass:g}" if c.topk_mass else ""), flush=True)
             from tensorfold.cuda.markers import resume_points
 
             from .. import text_dir

@@ -73,6 +73,58 @@ def routed_topk(trained: int, experts: int) -> tuple[int, int]:
     return k, k if rule == "renorm" else trained
 
 
+MTP_TOPK_ENV, DECODE_TOPK_ENV = "TENSORFOLD_MTP_MOE_TOPK", "TENSORFOLD_MOE_TOPK_DECODE"
+MASS_ENV = "TENSORFOLD_MOE_TOPK_MASS"
+
+
+def call_overrides(top_k: int) -> tuple[int, int, float]:
+    """(MTP layer's k, decode windows' k, gate mass) from the environment; 0, 0, 0.0 while unset.
+
+    TENSORFOLD_MTP_MOE_TOPK=<k> routes the MTP head's own layer to k experts while the trunk keeps ``top_k``: drafts
+    only, which the trunk verifies, so greedy replies stay the same. TENSORFOLD_MOE_TOPK_DECODE=<k> routes decode
+    windows (verify rows, serial steps and the MTP layer unless its own flag says otherwise) to k experts and leaves
+    prompt passes at ``top_k``. Both take 1 to ``top_k``, since the buffers hold ``top_k`` + 1 slots.
+
+    TENSORFOLD_MOE_TOPK_MASS=<p> (0 < p <= 1) keeps a row's fewest top picks whose softmax mass over all experts
+    reaches p, at most the call's k. The picks past them route to the row's first expert with weight 0, so they read
+    no expert weights and add nothing."""
+
+    import os
+
+    def k_of(name: str) -> int:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            return 0
+        if not value.isdecimal() or not 1 <= int(value) <= top_k:
+            raise ValueError(f"{name}: experts a token, 1 to {top_k} (the served k), not {value!r}")
+        return int(value)
+
+    value = os.environ.get(MASS_ENV, "").strip()
+    try:
+        mass = float(value) if value else 0.0
+    except ValueError:
+        mass = -1.0
+    if value and not 0.0 < mass <= 1.0:
+        raise ValueError(f"{MASS_ENV}: a softmax mass above 0 and at most 1, not {value!r}")
+    return k_of(MTP_TOPK_ENV), k_of(DECODE_TOPK_ENV), mass
+
+
+def call_topk(cfg: Any, *, mtp: bool, prompt: bool) -> tuple[int, int]:
+    """(experts a row routes to, experts whose gate mass the weights divide by) for one MoE call: the MTP layer's,
+    a decode window's or a prompt pass's (``call_overrides``). Unset, ``(cfg.top_k, weight_k(cfg))``."""
+
+    k = cfg.top_k
+    decode, own = getattr(cfg, "decode_top_k", 0), getattr(cfg, "mtp_top_k", 0)
+    if not prompt and decode:
+        k = decode
+    if mtp and own:
+        k = own
+    if k == cfg.top_k:
+        return k, weight_k(cfg)
+    # renorm divides by the call's own picks; token_alpha keeps the checkpoint's top k_train
+    return k, (cfg.trained_top_k or cfg.top_k) if getattr(cfg, "topk_scale", "renorm") == "token_alpha" else k
+
+
 def weight_k(cfg: Any) -> int:
     """The top experts whose gate mass the routed weights divide by: ``cfg.norm_k``, or ``cfg.top_k`` when unset (0)
     or absent (the tests' stand-in configs)."""
@@ -139,6 +191,11 @@ class Config:
     # the picks whose gate mass the routed weights divide by (``routed_topk``); 0: all ``top_k`` of them
     norm_k: int = 0
     trained_top_k: int = 0             # the checkpoint's num_experts_per_tok (0: ``top_k``)
+    topk_scale: str = "renorm"         # TENSORFOLD_MOE_TOPK_SCALE
+    # ``call_overrides``: the MTP layer's and decode windows' k (0: ``top_k``), the gate mass (0: off)
+    mtp_top_k: int = 0
+    decode_top_k: int = 0
+    topk_mass: float = 0.0
 
     @classmethod
     def read(cls, model_dir: str | Path) -> "Config":
@@ -155,7 +212,12 @@ class Config:
         group = int(((groups.get("group_0") or {}).get("weights") or {}).get("group_size", 16))
         index_heads, index_dim = indexer_shape(t)
         top_k, norm_k = routed_topk(int(t["num_experts_per_tok"]), int(t["num_experts"]))
+        mtp_top_k, decode_top_k, topk_mass = call_overrides(top_k)
+        from tensorfold.env_flags import choice
+
         return cls(
+            topk_scale=choice(TOPK_SCALE_ENV, TOPK_SCALES, "renorm"), mtp_top_k=mtp_top_k,
+            decode_top_k=decode_top_k, topk_mass=topk_mass,
             hidden=int(t["hidden_size"]), layers=int(t["num_hidden_layers"]),
             layer_types=["linear" if k == "linear_attention" else "attention" for k in t["layer_types"]],
             vocab=int(t["vocab_size"]), eps=float(t["rms_norm_eps"]), heads=int(t["num_attention_heads"]),
