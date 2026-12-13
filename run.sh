@@ -296,8 +296,10 @@ qwen_fp4() {
 # experts a token, weights over the top 8's gate mass. Against 8 experts it scores assistant 58.0 vs 45.8, +12.1
 # [+4.0, +20.5], p 0.001, coding +4.1 [-1.3, +9.7], and costs 15% serial and 25-30% drafted decode (tf-runs/qwen4-1211/
 # topk16). TOPK=8 restores the checkpoint's routing; a TF_ENV entry for the same key comes later and wins
+# Idle prompt pieces of 4,096 rows (2,048 unset, +0.7 GiB): cold prefill 1.02x at 8K and 32K, 1.06x at 128K, 1.05x at
+# 258K, greedy replies 16/16 equal (tf-runs/qwen4-1211/prefill, 12 Dec). TF_ENV="TENSORFOLD_PIECE_SCHEDULE=" restores 2,048
 qwen4_35b() {
-    TF_ENV="TENSORFOLD_MOE_TOPK=${TOPK:-16} TENSORFOLD_MOE_TOPK_SCALE=${TOPK_SCALE:-token_alpha} ${TF_ENV:-}" \
+    TF_ENV="TENSORFOLD_MOE_TOPK=${TOPK:-16} TENSORFOLD_MOE_TOPK_SCALE=${TOPK_SCALE:-token_alpha} TENSORFOLD_PIECE_SCHEDULE=4096 ${TF_ENV:-}" \
     QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark-c1}" VISION=0 KV="${KV:-bf16}" qwen qwen4-35b-a3b
 }
 

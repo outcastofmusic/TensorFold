@@ -17,10 +17,10 @@ TOP, RATIO = 512, 4
 # ---- the flag -------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("on, start, want", [
-    ("", "", 0), ("0", "", 0), ("0", "64", 0),          # off: the threshold alone does nothing
-    ("1", "", qsa.FUSED_BLOCKS), ("1", "64", 64), (" 1 ", " 8192 ", 8192),
+    ("0", "", 0), ("0", "64", 0),                       # off: the threshold alone does nothing
+    ("", "", qsa.FUSED_BLOCKS), ("1", "", qsa.FUSED_BLOCKS), ("1", "64", 64), (" 1 ", " 8192 ", 8192),
 ])
-def test_the_fused_select_is_off_unless_asked_and_starts_at_flux_s_crossover(monkeypatch, on, start, want):
+def test_the_fused_select_is_on_unless_turned_off_and_starts_at_flux_s_crossover(monkeypatch, on, start, want):
     monkeypatch.setenv(qsa.FUSED_ENV, on)
     monkeypatch.setenv(qsa.FUSED_FROM_ENV, start)
     assert qsa.fused_from() == want
@@ -47,7 +47,7 @@ def test_the_module_reads_the_flag_once_at_import(monkeypatch):
         monkeypatch.delenv(qsa.FUSED_ENV)
         monkeypatch.delenv(qsa.FUSED_FROM_ENV)
         importlib.reload(qsa)
-    assert qsa.FUSED_FROM == 0
+    assert qsa.FUSED_FROM == qsa.FUSED_BLOCKS
 
 
 @pytest.mark.parametrize("blocks, fast, groups, want", [
