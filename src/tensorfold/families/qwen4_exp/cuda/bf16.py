@@ -122,8 +122,91 @@ if HAS_TRITON:
         out_mask = m_ok[:, None] & n_ok[None, :]
         tl.store(OUT + rm[:, None] * N + rn[None, :], total if F32 else total.to(tl.bfloat16), mask=out_mask)
 
+    @triton.jit
+    def _b16mm_pipe(X, W, OUT, M, x_stride,
+                    N: tl.constexpr, K: tl.constexpr, SK: tl.constexpr, BM: tl.constexpr,
+                    BLOCK_N: tl.constexpr, BK: tl.constexpr, F32: tl.constexpr, NT: tl.constexpr,
+                    FLAT: tl.constexpr):
+        """``_b16mm_ks``'s bytes on one software-pipelined K loop, the column tiles of a row block side by side.
 
-INNER_K_ROWS = 129          # from here ``matmul`` tiles 128 rows, and ``inner_k`` sums the K slices in one launch
+        ``_b16mm_ks`` runs each slice as its own inner loop, and Triton pipelines only innermost loops, so its loads
+        refill every NB blocks (4 on Qwen4's [260, 8192] HC down projection, 10.7 TFLOPS). Here the loop over K is
+        innermost: FLAT steps one BK block at a time and closes a slice under an ``if``, and otherwise each step is a
+        whole slice of NB unrolled blocks. Either way a slice is the same dots in the same order from a zero
+        accumulator. The slice totals start from -0.0, which IEEE addition leaves every value unchanged by, so
+        total = p0, then total + p_s as ``_reduce`` adds them. Program ids walk the NT column tiles of one row block
+        before the next, so the tiles that read the same x rows run together and share them through L2, where
+        ``_b16mm_ks``'s grid reads each x row from DRAM once a column tile."""
+
+        pid = tl.program_id(0)
+        pid_n = pid % NT
+        rm = (pid // NT) * BM + tl.arange(0, BM)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        rk = tl.arange(0, BK)
+        m_ok = rm < M
+        n_ok = rn < N
+        NB: tl.constexpr = K // SK // BK
+        total = tl.full((BM, BLOCK_N), -0.0, dtype=tl.float32)
+        if FLAT:
+            acc = tl.zeros((BM, BLOCK_N), dtype=tl.float32)
+            for j in range(SK * NB):
+                k0 = j * BK
+                x = tl.load(X + rm[:, None] * x_stride + (k0 + rk)[None, :], mask=m_ok[:, None], other=0.0)
+                w = tl.load(W + rn[:, None] * K + (k0 + rk)[None, :], mask=n_ok[:, None], other=0.0)
+                acc = tl.dot(x, tl.trans(w), acc)
+                if j % NB == NB - 1:
+                    total = total + acc
+                    acc = tl.zeros((BM, BLOCK_N), dtype=tl.float32)
+        else:
+            for s in range(SK):
+                acc = tl.zeros((BM, BLOCK_N), dtype=tl.float32)
+                for i in tl.static_range(NB):
+                    k0 = (s * NB + i) * BK
+                    x = tl.load(X + rm[:, None] * x_stride + (k0 + rk)[None, :], mask=m_ok[:, None], other=0.0)
+                    w = tl.load(W + rn[:, None] * K + (k0 + rk)[None, :], mask=n_ok[:, None], other=0.0)
+                    acc = tl.dot(x, tl.trans(w), acc)
+                total = total + acc
+        out_mask = m_ok[:, None] & n_ok[None, :]
+        tl.store(OUT + rm[:, None] * N + rn[None, :], total if F32 else total.to(tl.bfloat16), mask=out_mask)
+
+
+PIPE_ENV = "TENSORFOLD_HC_DOWN_PIPE"
+
+
+@dataclass(frozen=True)
+class Pipe:
+    """``_b16mm_pipe``'s launch: none of these change a byte (each output keeps its dot chain and slice adds)."""
+
+    bm: int = 128
+    block_n: int = 64
+    num_warps: int = 4
+    num_stages: int = 3
+    flat: bool = False
+
+
+def pipe_from(value: str) -> Pipe | None:
+    """TENSORFOLD_HC_DOWN_PIPE: unset, empty or 0 off; 1 on with ``Pipe()``; or ``BMxBNxWARPSxSTAGES[:flat]`` (the
+    window's bench picks one, e.g. ``128x64x8x3``). Anything else stops the start."""
+
+    value = value.strip()
+    if value in ("", "0"):
+        return None
+    if value == "1":
+        return Pipe()
+    tile, _, mode = value.partition(":")
+    parts = tile.split("x")
+    if len(parts) != 4 or not all(p.isdecimal() for p in parts) or mode not in ("", "flat", "unroll"):
+        raise ValueError(f"{PIPE_ENV}: 0, 1 or BMxBNxWARPSxSTAGES[:flat|:unroll], not {value!r}")
+    bm, bn, warps, stages = (int(p) for p in parts)
+    if bm not in (64, 128) or bn not in (32, 64, 128, 256) or warps not in (4, 8) or not 2 <= stages <= 5:
+        raise ValueError(f"{PIPE_ENV}: BM 64 or 128, BN 32-256, 4 or 8 warps, 2-5 stages, not {value!r}")
+    return Pipe(bm, bn, warps, stages, mode == "flat")
+
+
+PIPE = pipe_from(__import__("os").environ.get(PIPE_ENV, ""))    # read once at import, like qsa.FUSED_FROM
+
+
+INNER_K_ROWS = 129         # from here ``matmul`` tiles 128 rows, and ``inner_k`` sums the K slices in one launch
 INNER_K_BLOCKS = 2          # fewest BK blocks a slice for ``_b16mm_ks``: see ``inner_k_fits``
 
 
@@ -140,11 +223,12 @@ def inner_k_fits(m: int, k: int, sk: int, bk: int = BK) -> bool:
 
 def matmul(x: torch.Tensor, b: B16, *, out: torch.Tensor | None = None, f32: bool = False,
            sk: int | None = None, num_warps: int = 4, num_stages: int = 3,
-           block_n: int = BN, bk: int = BK, inner_k: bool = False) -> torch.Tensor:
+           block_n: int = BN, bk: int = BK, inner_k: bool = False, pipe: Pipe | None = None) -> torch.Tensor:
     """x [M, K] bf16 @ b.T -> [M, N] bf16 (or fp32 sums), K slices summed in slice order.
 
     ``inner_k``: on the shapes ``inner_k_fits`` accepts, each program sums its tile's slices itself (``_b16mm_ks``),
-    the same bits without the [SK, M, N] fp32 partials and the ``_reduce`` launch."""
+    the same bits without the [SK, M, N] fp32 partials and the ``_reduce`` launch. ``pipe`` (default ``PIPE``, from
+    TENSORFOLD_HC_DOWN_PIPE) runs those shapes on ``_b16mm_pipe`` instead, with the same bits again."""
 
     if not HAS_TRITON:
         raise RuntimeError("the BF16 matmul needs Triton (the CUDA engine's environment)")
@@ -160,6 +244,13 @@ def matmul(x: torch.Tensor, b: B16, *, out: torch.Tensor | None = None, f32: boo
         raise ValueError(f"b16 matmul: out {tuple(out.shape)} {out.dtype} must be a contiguous ({m}, {b.n}), "
                          f"dtype matching f32={f32}")
     bm = 128 if m > 128 else 16
+    pipe = pipe or PIPE
+    if inner_k and inner_k_fits(m, k, sk, bk) and pipe is not None:
+        nt = -(-b.n // pipe.block_n)
+        _b16mm_pipe[(triton.cdiv(m, pipe.bm) * nt,)](
+            x, b.weight, out, m, x.stride(0), N=b.n, K=k, SK=sk, BM=pipe.bm, BLOCK_N=pipe.block_n, BK=bk, F32=f32,
+            NT=nt, FLAT=pipe.flat, num_warps=pipe.num_warps, num_stages=pipe.num_stages)
+        return out
     if inner_k and inner_k_fits(m, k, sk, bk):
         _b16mm_ks[(triton.cdiv(m, bm), -(-b.n // block_n))](
             x, b.weight, out, m, x.stride(0), N=b.n, K=k, SK=sk, BM=bm, BLOCK_N=block_n, BK=bk, F32=f32,
