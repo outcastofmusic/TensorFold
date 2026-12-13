@@ -69,6 +69,7 @@ def calls(monkeypatch):
     for name in ("_scores", "_select", "_select_tiles"):
         monkeypatch.setattr(att, name, _Launch(seen, name))
     monkeypatch.setattr(qsa, "scores", lambda *args: seen.append(("qsa_scores", args[4:], {})))
+    monkeypatch.setattr(qsa, "FUSED_FROM", 0)        # the unfused plan; test_qsa_fused.py covers the fused select
     return seen
 
 
