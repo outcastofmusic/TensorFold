@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-NK, NV, DK, DV = 16, 48, 128, 128
+NK, NV, DK, DV = 16, 48, 128, 128        # Flash Next's heads: the defaults; the engine passes cfg.nk, cfg.nv
 CONV = 2 * NK * DK + NV * DV
 PW = CONV + NV * DV + 2 * NV
 

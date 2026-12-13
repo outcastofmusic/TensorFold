@@ -115,9 +115,12 @@ void gdn_front_cuda(const at::Tensor& P, const at::Tensor& conv_ptrs, const at::
             dt_bias.data_ptr<float>(), q.data_ptr<float>(), k.data_ptr<float>(), (__nv_bfloat16*)v.data_ptr(),
             g.data_ptr<float>(), beta.data_ptr<float>());
     };
-    if (nv == 48) launch(front_kernel<16, 48>, 16);
-    else if (nv == 24) launch(front_kernel<8, 24>, 8);
-    else TORCH_CHECK(false, "gdn front: 48 or 24 value heads");
+    const int nk = (int)q.size(1);                       // q is (rows, nk, DK)
+    if (nk == 16 && nv == 48) launch(front_kernel<16, 48>, 16);
+    else if (nk == 8 && nv == 24) launch(front_kernel<8, 24>, 8);
+    else if (nk == 16 && nv == 32) launch(front_kernel<16, 32>, 16);
+    else if (nk == 8 && nv == 16) launch(front_kernel<8, 16>, 8);
+    else TORCH_CHECK(false, "gdn front: (16, 48), (8, 24), (16, 32) or (8, 16) key and value heads");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -130,8 +133,11 @@ void gdn_back_cuda(const at::Tensor& y, const at::Tensor& P, const at::Tensor& n
             (const __nv_bfloat16*)y.data_ptr(), (const __nv_bfloat16*)P.data_ptr(),
             (const __nv_bfloat16*)norm_w.data_ptr(), (float)eps, (__nv_bfloat16*)out.data_ptr(), xs.data_ptr<float>());
     };
-    if (nv == 48) launch(back_kernel<16, 48>);
-    else if (nv == 24) launch(back_kernel<8, 24>);
-    else TORCH_CHECK(false, "gdn back: 48 or 24 value heads");
+    const int nk = (int)((P.size(1) - 2 * nv * DV - 2 * nv) / (2 * DK));   // P rows: qkv | z | b | a
+    if (nk == 16 && nv == 48) launch(back_kernel<16, 48>);
+    else if (nk == 8 && nv == 24) launch(back_kernel<8, 24>);
+    else if (nk == 16 && nv == 32) launch(back_kernel<16, 32>);
+    else if (nk == 8 && nv == 16) launch(back_kernel<8, 16>);
+    else TORCH_CHECK(false, "gdn back: (16, 48), (8, 24), (16, 32) or (8, 16) key and value heads");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -24,8 +24,9 @@ void chain(const at::Tensor& P, const at::Tensor& cs, const at::Tensor& cw, cons
     check(norm_w, at::kBFloat16, "norm");
     check(out, at::kBFloat16, "out");
     check(xs, at::kFloat, "group sums");
-    const int64_t nv = a_log.numel(), nk = nv / 3;
-    TORCH_CHECK(nv == 48 || nv == 24, "48 or 24 value heads");
+    const int64_t nv = a_log.numel(), nk = (cw.size(0) / 128 - nv) / 2;   // conv channels: 2 * nk * 128 + nv * 128
+    TORCH_CHECK((nk == 16 && nv == 48) || (nk == 8 && nv == 24) || (nk == 16 && nv == 32) || (nk == 8 && nv == 16),
+                "(16, 48), (8, 24), (16, 32) or (8, 16) key and value heads");
     TORCH_CHECK(P.size(0) >= rows && P.size(1) == 2 * nk * 128 + 2 * nv * 128 + 2 * nv, "P width");
     TORCH_CHECK(state_in.numel() == nv * 128 * 128, "state must be [nv, 128, 128]");
     c10::cuda::CUDAGuard guard(P.device());

@@ -93,13 +93,16 @@ _HEADERS: list = []          # the files (path, mtime, size) headers() last pars
 def headers(model_dir: str | Path, *, rank: int | None = None, files: list[Path] | None = None) -> dict:
     path = Path(model_dir)
     files = list(files or []) or (sorted(path.glob(f"*.rank{rank}.safetensors")) if rank is not None else [])
+    owner: dict | None = None
     if not files:
         other = sorted(path.glob("*.rank*.safetensors"))
         if other:
             raise ValueError("checkpoint contains another rank's split weights; use this rank's folder")
         index = path / "model.safetensors.index.json"
-        files = ([path / n for n in sorted(set(json.loads(index.read_text())["weight_map"].values()))]
-                 if index.exists() else sorted(path.glob("*.safetensors")))
+        # A derived checkpoint (tools/qwen4_requant.py) links the source's shards and repoints replaced tensors to
+        # its own files, so a shard can hold a tensor the index places elsewhere: the index decides which copy counts.
+        owner = json.loads(index.read_text())["weight_map"] if index.exists() else None
+        files = [path / n for n in sorted(set(owner.values()))] if owner is not None else sorted(path.glob("*.safetensors"))
     if not files:
         raise ValueError("startup memory estimate needs the checkpoint tensor headers")
     # a start-up asks twice (the engine, then the estimate), and a 150,000-tensor checkpoint takes 0.4 s to parse
@@ -115,7 +118,7 @@ def headers(model_dir: str | Path, *, rank: int | None = None, files: list[Path]
             entries = json.loads(stream.read(size))
         split = ".rank" in file.name
         for name, info in entries.items():
-            if name == "__metadata__":
+            if name == "__metadata__" or (owner is not None and owner.get(name) != file.name):
                 continue
             if name in out:
                 raise ValueError(f"duplicate checkpoint tensor: {name}")

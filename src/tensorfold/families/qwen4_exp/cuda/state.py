@@ -109,7 +109,7 @@ class Buffers:
         self.ple_pss = torch.empty((rows, c.streams), dtype=f32, device=dev)
         self.ple_nrow = torch.empty((rows, wide), dtype=bf, device=dev)
         # split-K partials for the largest matmul of a window (prompt chunks take K whole)
-        self.part = torch.empty((1 if prefill else 32 * max(rows, 4) * 2560,), dtype=f32, device=dev)
+        self.part = torch.empty((1 if prefill else 32 * max(rows, 4) * c.hidden,), dtype=f32, device=dev)
         # MTP
         self.mtp_e = torch.empty((rows, c.hidden), dtype=bf, device=dev)
         self.mtp_xe = torch.empty((rows, c.hidden // 32), dtype=f32, device=dev)

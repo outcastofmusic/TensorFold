@@ -54,8 +54,11 @@ def write(dir: Path, *, layers: int = 2, experts: int = 2, vocab: int = 256, hid
           moe_width: int = 128, shared_width: int = 64, streams: int = 4, low: int = 64,
           ple: bool = True, mtp: bool = True, seed: int = 0, prefix: str = "", ple_bf16: bool = False,
           mxfp8: bool = False, ple_nvfp4: bool = False, centred: bool = False, fp8block: bool = False,
-          mtp_experts: str = "bf16", mtp_scale: str = "tensor") -> Path:
-    """Write ModelOpt weights with bf16 or FP8 MTP experts and tensor, row or block FP8 scales."""
+          mtp_experts: str = "bf16", mtp_scale: str = "tensor", ple_fp8: bool = False,
+          model_type: str = "qwen4_exp", fp8rows: bool = False) -> Path:
+    """Write ModelOpt weights with bf16 or FP8 MTP experts and tensor, row or block FP8 scales. ``ple_fp8``: e4m3
+    n-gram rows with one F32 table scale (RadixArk's Qwen4-35B-A3B); ``model_type``: config.json's. ``fp8rows``
+    with ``fp8block``: a scale a row and 64 inputs, amax/448 rounded to nearest (our Qwen4 requantization)."""
     if mtp_experts not in ("bf16", "fp8", "fp8_dequant") or mtp_scale not in ("tensor", "row", "block"):
         raise ValueError("unsupported MTP expert format or scale layout")
     dir.mkdir(parents=True, exist_ok=True)
@@ -80,7 +83,12 @@ def write(dir: Path, *, layers: int = 2, experts: int = 2, vocab: int = 256, hid
 
     def linear(name: str, n: int, k: int, *, fp4: bool, mx: bool = False, blk: bool = False) -> None:
         w = rand(n, k)
-        if blk and fp8block:                               # e4m3 with an fp32 scale per 128x128 block
+        if blk and fp8block and fp8rows:                   # e4m3 with an fp32 scale per row and 64 inputs
+            g = w.float().view(n, k // 64, 64)
+            s = g.abs().amax(-1).clamp_min(1e-12) / 448.0                            # [n, K/64]
+            add(name + ".weight", (g / s[..., None]).view(n, k).to(torch.float8_e4m3fn))
+            add(name + ".weight_scale_inv", s)
+        elif blk and fp8block:                             # e4m3 with an fp32 scale per 128x128 block
             nb = -(-n // 128)
             g = torch.zeros(nb * 128, k)
             g[:n] = w.float()
@@ -105,6 +113,7 @@ def write(dir: Path, *, layers: int = 2, experts: int = 2, vocab: int = 256, hid
 
     cfg = _config(layers, experts, vocab, hidden, heads, kv_heads, hd, nk, nv, dk, dv, moe_width,
                   shared_width, streams, low, ple)
+    cfg["model_type"] = model_type
     (dir / "config.json").write_text(json.dumps(cfg, indent=1))
 
     add("model.embed_tokens.weight", rand(vocab, hidden))
@@ -157,6 +166,10 @@ def write(dir: Path, *, layers: int = 2, experts: int = 2, vocab: int = 256, hid
             dims = int(ng.dims)
             if ple_bf16:                                   # the published revision: plain bf16 rows, no scales
                 add(f"{b}.ple.ple_embedding.ngram_embedding.shard_0.weight", rand(heads_rows, dims))
+            elif ple_fp8:                                  # e4m3 rows, one F32 [1] scale for the whole table
+                add(f"{b}.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                    rand(heads_rows, dims, scale=50.0).to(torch.float8_e4m3fn))
+                add(f"{b}.ple.ple_embedding.ngram_embedding.weight_scale", torch.tensor([0.0025]))
             elif ple_nvfp4:                                # codes, e4m3 a 16 values, one table scale
                 words, s8, s2 = _quant_rows(rand(heads_rows, dims), rng)
                 add(f"{b}.ple.ple_embedding.ngram_embedding.shard_0.weight", words)

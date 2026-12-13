@@ -15,7 +15,8 @@
 namespace {
 
 constexpr int DK = 128, DV = 128, TAPS = 4;
-// NK key heads and NV value heads: the whole layer (16, 48) or one tensor-parallel rank's share (8, 24)
+// NK key heads and NV value heads: Flash Next's whole layer (16, 48) or one tensor-parallel rank's share (8, 24),
+// Qwen4-35B-A3B's (16, 32) or (8, 16). Upstream 87ea5f637 fixed the same kernels running a Qwen4 layer at 48 heads (NaN).
 
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
@@ -229,24 +230,28 @@ void gdn_chain_cuda(const at::Tensor& P, const at::Tensor& cs, const at::Tensor&
         ptr<__nv_bfloat16>(out), ptr<float>(xs), ptr<float>(state_out), ptr<float>(k_save),
         ptr<__nv_bfloat16>(v_save), ptr<float>(g_save), ptr<float>(b_save));
     };
-    if (nv == 48) launch(rows > 1 ? chain_kernel<16, 48, true> : chain_kernel<16, 48, false>, 48);
-    else if (nv == 24) launch(rows > 1 ? chain_kernel<8, 24, true> : chain_kernel<8, 24, false>, 24);
-    else TORCH_CHECK(false, "gdn chain: 48 or 24 value heads");
+    const int nk = (int)(cw.size(0) / DK - nv) / 2;      // conv channels: 2 * nk * DK + nv * DV
+    if (nk == 16 && nv == 48) launch(rows > 1 ? chain_kernel<16, 48, true> : chain_kernel<16, 48, false>, 48);
+    else if (nk == 8 && nv == 24) launch(rows > 1 ? chain_kernel<8, 24, true> : chain_kernel<8, 24, false>, 24);
+    else if (nk == 16 && nv == 32) launch(rows > 1 ? chain_kernel<16, 32, true> : chain_kernel<16, 32, false>, 32);
+    else if (nk == 8 && nv == 16) launch(rows > 1 ? chain_kernel<8, 16, true> : chain_kernel<8, 16, false>, 16);
+    else TORCH_CHECK(false, "gdn chain: (16, 48), (8, 24), (16, 32) or (8, 16) key and value heads");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void gdn_replay_cuda(const at::Tensor& state_in, const at::Tensor& k_save, const at::Tensor& v_save,
                      const at::Tensor& g_save, const at::Tensor& b_save, int64_t rows, at::Tensor& state_out) {
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int nv = (int)g_save.size(1);
-    if (nv == 48)
-        replay_kernel<16, 48><<<48, 1024, 0, stream>>>(
+    const int nk = (int)k_save.size(1), nv = (int)g_save.size(1);
+    auto launch = [&](auto kernel) {
+        kernel<<<nv, 1024, 0, stream>>>(
             ptr<float>(state_in), ptr<float>(k_save), ptr<__nv_bfloat16>(v_save), ptr<float>(g_save),
             ptr<float>(b_save), (int)rows, ptr<float>(state_out));
-    else if (nv == 24)
-        replay_kernel<8, 24><<<24, 1024, 0, stream>>>(
-            ptr<float>(state_in), ptr<float>(k_save), ptr<__nv_bfloat16>(v_save), ptr<float>(g_save),
-            ptr<float>(b_save), (int)rows, ptr<float>(state_out));
-    else TORCH_CHECK(false, "gdn replay: 48 or 24 value heads");
+    };
+    if (nk == 16 && nv == 48) launch(replay_kernel<16, 48>);
+    else if (nk == 8 && nv == 24) launch(replay_kernel<8, 24>);
+    else if (nk == 16 && nv == 32) launch(replay_kernel<16, 32>);
+    else if (nk == 8 && nv == 16) launch(replay_kernel<8, 16>);
+    else TORCH_CHECK(false, "gdn replay: (16, 48), (8, 24), (16, 32) or (8, 16) key and value heads");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -11,10 +11,11 @@ _lock = threading.Lock()
 
 
 @torch.no_grad()
-def _check(candidate, device) -> bool:
-    """Compare every output with the released kernels without touching the model or its random generator."""
+def _check(candidate, device, dims: int = 2560) -> bool:
+    """Compare every output with the released kernels at the model's stream width ``dims`` (its hidden size: the
+    kernel compiles per width) without touching the model or its random generator."""
 
-    rows, dims, streams, slots = 7, 2560, 4, 9
+    rows, streams, slots = 7, 4, 9
     with torch.cuda.device(device):
         generator = torch.Generator(device=device).manual_seed(1927)
         def random(shape, dtype=torch.bfloat16):
@@ -73,14 +74,15 @@ def _check_upmix(candidate, device) -> bool:
     return True
 
 
-def fuser(device, *, upmix: bool = False):
-    """A cached callable or process-lifetime fallback; concurrent first callers share the same check."""
+def fuser(device, *, upmix: bool = False, dims: int = 2560):
+    """A cached callable or process-lifetime fallback; concurrent first callers share the same check. ``dims``: the
+    write-norm's stream width, checked once per width (Flash Next 2560, Qwen4-35B-A3B 2048)."""
 
     device = torch.device(device)
     if device.type != "cuda":
         return None
     index = device.index if device.index is not None else torch.cuda.current_device()
-    key = (index, upmix)
+    key = (index, upmix, dims)
     if key in _checked:
         return _checked[key]
     with _lock:
@@ -93,7 +95,7 @@ def fuser(device, *, upmix: bool = False):
                         from .hc_upmix import prefill_upmix as fused
                     else:
                         from .hc_fused import write_norm as fused
-                    equal = (_check_upmix if upmix else _check)(fused, device)
+                    equal = _check_upmix(fused, device) if upmix else _check(fused, device, dims)
                     if equal:
                         candidate = fused
                     status = "passed; enabled" if equal else "bytes differ; using released kernels"
