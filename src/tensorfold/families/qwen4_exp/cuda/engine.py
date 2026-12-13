@@ -111,8 +111,28 @@ class FlashNextEngine:
         # the kernel flags, read once here: an unknown value stops the start before any read
         # TF_EXL3_PDL, the EXL3 kernels' one switch (exl3.switches.ENVS)
         exl3_switches.use(exl3_switches.read())
+        # TENSORFOLD_PROMPT_EXPERTS_W4A4 and its row and layer settings: NVFP4 x NVFP4 routed experts on long prompts
+        from tensorfold.cuda.nvfp4 import experts_ck
+
+        w4a4 = experts_ck.read()
+        experts_ck.use(w4a4)
         # TENSORFOLD_PREFILL_ROWS (before admission: the rows size the scratch)
-        exl3_mm.use(exl3_mm.read())
+        switches = exl3_mm.read()
+        from .prompt_plan import piece_schedule
+
+        # TENSORFOLD_PIECE_SCHEDULE: idle piece widths by the rows left; its widest sizes the buffers on either storage
+        schedule = piece_schedule()
+        if schedule:
+            from dataclasses import replace
+
+            from tensorfold.cuda.geometry import indexed_prefill_rows
+
+            set_rows = indexed_prefill_rows()
+            if set_rows is not None and set_rows != schedule[0][0]:
+                raise ValueError(f"TENSORFOLD_PREFILL_ROWS {set_rows} and TENSORFOLD_PIECE_SCHEDULE's widest piece "
+                                 f"{schedule[0][0]} disagree: set one, or make them equal")
+            switches = replace(switches, prompt_rows=schedule[0][0])
+        exl3_mm.use(switches)
         exl3 = is_exl3(model_dir)
         if (exl3 or quant_method(read_config(model_dir)) == "modelopt") and tp != 1:
             raise ValueError(f"{'EXL3 packs' if exl3 else 'NVFP4 checkpoints'} of Flash Next run on one GPU: drop --tp "
@@ -121,8 +141,8 @@ class FlashNextEngine:
             raise ValueError("--ple-on-ssd reads the MLX checkpoint's n-gram tables; an EXL3 pack maps its own table "
                              "from its file, so drop --ple-on-ssd")
         from .decode import Engine
-        from .prompt_plan import (choose as prompt_plan, long_piece_tokens, prompt_tail, storage,
-                                  use as use_long_pieces, use_tail)
+        from .prompt_plan import (choose as prompt_plan, fill_gather_s, long_piece_tokens, prompt_tail, schedule_text,
+                                  storage, use as use_long_pieces, use_schedule, use_tail)
         from .kvcache import BITS_OF, check as check_kv
         from .weights import draft_token_ids, load
         from tensorfold.cuda.capacity import admit, config, gather_ints
@@ -131,11 +151,13 @@ class FlashNextEngine:
 
         # TENSORFOLD_PREFILL_ROWS: prompt pieces of that many rows, admitted with the window (not the idle plan); an
         # EXL3 pack's pieces and scratch take exl3_mm.Switches.prompt_rows (installed above), set or not
-        chunk = exl3_mm.current().prompt_rows if exl3 else indexed_prefill_rows()
+        chunk = exl3_mm.current().prompt_rows if exl3 else (schedule[0][0] if schedule else indexed_prefill_rows())
         # TENSORFOLD_LONG_PIECE_TOKENS: an NVFP4 checkpoint's 4,096-row idle pieces, while that many rows remain
         long_from = long_piece_tokens()
         # TENSORFOLD_PROMPT_TAIL=1: a prompt's last two idle pieces split evenly instead of ending in a short one
         even_tail = prompt_tail()
+        # TENSORFOLD_FILL_GATHER_MS: an idle --parallel server holds a request that long for others arriving with it
+        gather_s = fill_gather_s()
 
         if tp not in (1, 2) or rank not in range(tp):
             raise ValueError(f"rank {rank} of {tp}: Flash Next runs on one GPU or two")
@@ -179,6 +201,12 @@ class FlashNextEngine:
                                                kept=KEEP_SERIAL + 1, prefill_rows=rows0)))
         if exl3:
             geometry = admission(geometry)
+        elif w4a4.on:                                  # the W4A4 pass's temporaries at the widest piece
+            from tensorfold.cuda.geometry import with_fixed
+
+            geometry = (lambda plain: lambda text: with_fixed(plain(text), experts_ck.scratch_bytes(
+                rows0, int(text["num_experts_per_tok"]) + 1, int(text["moe_intermediate_size"]),
+                int(text["hidden_size"]))))(geometry)
         from .weight_types import served_text, weight_k
 
         # TENSORFOLD_MOE_TOPK: the routed scratch the admission sizes holds the served experts a token
@@ -188,7 +216,8 @@ class FlashNextEngine:
         workspace = vision_workspace() if vision else 0
         self.capacity_plan = admit(model_dir, max_len, context_explicit, torch,
                                    capacity_geometry(geometry, model_dir, vision, rank, workspace),
-                                   vision_weights(indexed_weights(tp, mtp, mapped_tables=not ple_on_ssd), vision, rank),
+                                   vision_weights(experts_ck.admission(indexed_weights(
+                                       tp, mtp, mapped_tables=not ple_on_ssd)), vision, rank),
                                    rank=rank, world=tp,
                                    gather=gather, extra_files=extra_files(model_dir) if exl3 else ())
         text = served_text(config(model_dir))
@@ -198,6 +227,8 @@ class FlashNextEngine:
         # the MLX checkpoint's wide pieces and a set TENSORFOLD_PREFILL_ROWS keep one width
         self.long_from = long_from if prompt_workspace and storage(text.get("_quantization") or {}) == "nvfp4" else 0
         use_long_pieces(self.long_from)
+        self.schedule, self.gather_s = schedule, gather_s
+        use_schedule(schedule)
         self.even_tail = even_tail
         use_tail(even_tail)
         if prompt_workspace:
@@ -237,6 +268,12 @@ class FlashNextEngine:
             if (c.top_k, weight_k(c)) != (c.trained_top_k, c.trained_top_k):
                 print(f"[tensorfold] routed experts: {c.top_k} a token (checkpoint {c.trained_top_k}), weights over "
                       f"the top {weight_k(c)}'s gate mass", flush=True)
+            copy = sum(layer.moe.experts.ck.nbytes() for layer in w.layers
+                       if getattr(layer.moe.experts, "ck", None) is not None)
+            if copy:
+                print(f"[tensorfold] W4A4 prompt experts from {w4a4.min_rows} rows: a {copy / 2**30:.2f} GiB copy in "
+                      f"{sum(getattr(layer.moe.experts, 'ck', None) is not None for layer in w.layers)} layers"
+                      f"{f', layers {sorted(w4a4.keep)} kept W4A16' if w4a4.keep else ''}", flush=True)
             from tensorfold.cuda.markers import resume_points
 
             from .. import text_dir
@@ -295,7 +332,7 @@ class FlashNextEngine:
                                           prefill_rows=self.prefill_rows, workspace_bytes=prompt_workspace, graphs=lone,
                                           spec=self.spec, count_drafters=self.count_drafters,
                                           end_anchor=self.end_anchor, copy_rows=self.copy_rows)
-                self.scheduler = Scheduler(self.multi, max_streams=streams)
+                self.scheduler = Scheduler(self.multi, max_streams=streams, gather_s=gather_s)
             else:
                 self.e = Engine(w, capacity=self.max_len, max_rows=max(8, self.copy_rows), graphs=graphs,
                                 graph_rows=max(8, self.depth + 1),
@@ -398,8 +435,11 @@ class FlashNextEngine:
             how += f", read again after warm-up in {reread_s:.1f}s ({pinned / 2**30:.2f} GiB of pages locked)"
         kv = "" if self.kv_dtype == "bf16" else f"; {self.kv_dtype} KV cache (fp16 scale per 32 values)"
         print(f"[tensorfold] Flash Next on CUDA: {rule}; {where}{kv}; n-gram tables {how}; {captured} "
-              f"decode graphs captured; idle prompt pieces {self.prefill_rows} rows"
-              f"{f' while {self.long_from}+ prompt rows remain, else {PREFILL_ROWS}' if self.long_from else ''}; "
+              f"decode graphs captured; idle prompt pieces "
+              f"{schedule_text(self.schedule) if self.schedule else f'{self.prefill_rows} rows'}"
+              f"{f' while {self.long_from}+ prompt rows remain, else {PREFILL_ROWS}' if self.long_from else ''}"
+              f"{f', a request held {self.gather_s * 1e3:.0f} ms for others arriving with it' if self.gather_s else ''}"
+              f"; "
               f"prompt kernels warmed in {warm_s:.1f}s", flush=True)
 
     def _idle_work(self):

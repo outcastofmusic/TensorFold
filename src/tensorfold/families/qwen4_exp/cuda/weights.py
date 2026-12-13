@@ -50,6 +50,7 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
     if exl3.is_exl3(model_dir):                       # an EXL3 pack: its own loader, the same dataclasses
         return exl3.load(model_dir, device, mtp=mtp, tp=tp, draft_vocab=draft_vocab, table_reads=table_reads)
     from . import nvfp4_moe
+    from tensorfold.cuda.nvfp4 import experts_ck
 
     full = Config.read(model_dir)
     rank, world = tp if tp is not None else (0, 1)
@@ -328,6 +329,10 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
                 up = (up[0][:, lo:hi], up[1][:, lo:hi], up[2])
                 down = (down[0][:, :, dlo * gs // 2:dhi * gs // 2], down[1][:, :, dlo:dhi], down[2])   # 8 bytes a block
             moe4 = nvfp4_moe.moe4_from_checkpoint(gate, up, down, shared)
+            if world == 1 and experts_ck.wanted(name + "."):    # TENSORFOLD_PROMPT_EXPERTS_W4A4: the W4A4 copy
+                inputs = tuple(torch.stack([raw(f"{name}.experts.{i}.{proj}.input_scale") for i in range(e)])
+                               for proj in ("gate_proj", "up_proj", "down_proj"))
+                moe4.ck = experts_ck.make(gate, up, down, inputs)
             del gate, up, down                           # the stacks are dead once the grids are tiled
         else:                                            # the MTP layer: BF16 stacked experts (excluded)
             gu = raw(name + ".experts.gate_up_proj").to(torch.bfloat16)          # [E, 2*NI, D]

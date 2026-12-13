@@ -272,8 +272,12 @@ def engine(model: str, ref: str, out: str, layers: list[int] | None = None, kv: 
 
     from tensorfold.families.qwen4_exp.cuda.decode import Engine
     from tensorfold.families.qwen4_exp.cuda.forward import commit, forward
+    from tensorfold.cuda.nvfp4 import experts_ck
     from tensorfold.families.qwen4_exp.cuda.weights import load
 
+    # TENSORFOLD_PROMPT_EXPERTS_W4A4=1 with TENSORFOLD_W4A4_MIN_ROWS=1: every 16-row chunk takes the W4A4 experts, the
+    # bits a prompt row gets in a long chunk (its codes and sums never depend on the other rows)
+    experts_ck.use(experts_ck.read())
     z = np.load(ref)
     w = load(model, mtp=False, draft_vocab=None)
     longest = max(len(z[f"{n}.ids"]) for n in z["names"])

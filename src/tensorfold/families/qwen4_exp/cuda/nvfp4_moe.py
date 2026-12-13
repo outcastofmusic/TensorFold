@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from tensorfold.cuda.nvfp4 import experts as nvx
+from tensorfold.cuda.nvfp4 import experts_ck
 
 from . import nvfp4, shared_stream
 
@@ -35,6 +36,7 @@ class MoE4:
     routed_experts: nvx.Experts4
     shared: Expert4
     kernel: str = "nvfp4"
+    ck: experts_ck.ExpertsCK | None = None    # the W4A4 copy for long prompt passes (TENSORFOLD_PROMPT_EXPERTS_W4A4)
 
     capturable = True     # the plan stays on the device
 
@@ -55,7 +57,8 @@ class MoE4:
         return self.routed_experts.dims                      # D: x's inputs, down's outputs
 
     def nbytes(self) -> int:
-        return self.routed_experts.nbytes() + self.shared.gu.nbytes() + self.shared.down.nbytes()
+        return (self.routed_experts.nbytes() + self.shared.gu.nbytes() + self.shared.down.nbytes()
+                + (self.ck.nbytes() if self.ck is not None else 0))
 
     def shared_act(self, x: torch.Tensor, prompt: bool = False) -> torch.Tensor:
         """x [R, D] bf16 -> the shared expert's SwiGLU [R, NI] bf16, bf16(bf16(silu(g)) * u) on bf16 g and u."""
@@ -109,7 +112,7 @@ def moe4_from_experts(gate: list, up: list, down: list, shared: tuple) -> MoE4:
 
 
 def moe(x: torch.Tensor, xs: torch.Tensor, router_rows: torch.Tensor, ex: MoE4, buf, cfg, *,
-        prompt_pass: bool = False) -> None:
+        prompt_pass: bool = False, prompt_only: bool = True) -> None:
     """Route rows x [R, D] and run their experts into buf (the shared ``moe`` contract); ``xs`` unused: no biases.
 
     Buffers of bf16 slots, a prompt's and a decode window's (``moe_prefill``), run the shared expert on the prompt
@@ -124,19 +127,26 @@ def moe(x: torch.Tensor, xs: torch.Tensor, router_rows: torch.Tensor, ex: MoE4, 
     rows, top_k = x.shape[0], int(cfg.num_experts_per_tok)
     prompt = buf.y.dtype != torch.float32                  # bf16 slots: a prompt's, or a decode window's moe_prefill
     tile = tiled(rows, prompt)
+    w4a4 = prompt and experts_ck.takes(ex.ck, rows, prompt_only)
     side = shared_stream.side(x.device, prompt_pass)
     if side is not None:            # slot top_k of act and y, which the routed kernels skip, written on the side
         with torch.cuda.stream(side.fork()):
             buf.act[:rows, top_k] = ex.shared_act(x, prompt)
             buf.y[:rows, top_k] = _shared(ex.shared.down, buf.act[:rows, top_k], prompt, not prompt)
     moe_mod.router(x, router_rows, buf.logits[:rows])
-    moe_mod.select(buf.logits[:rows], buf, top_k, ex.routed, nvx.TILE_ITEM if tile else nvx.PREFILL_TILE,
+    moe_mod.select(buf.logits[:rows], buf, top_k, ex.routed,
+                   experts_ck.TILE_ITEM if w4a4 else nvx.TILE_ITEM if tile else nvx.PREFILL_TILE,
                    norm_k=getattr(cfg, "norm_k", None))
-    nvx.gate_up(x, ex.routed_experts, buf.plan, buf.act.view(-1, ex.width), rows, skip=ex.routed, tile=tile)
-    if side is None:
-        buf.act[:rows, top_k] = ex.shared_act(x, prompt)
-    nvx.down(buf.act.view(-1, ex.width), ex.routed_experts, buf.plan, buf.y.view(-1, ex.dims), rows, skip=ex.routed,
-             tile=tile)
+    if w4a4:
+        experts_ck.run(x, ex.ck, buf.plan, buf.act.view(-1, ex.width), buf.y.view(-1, ex.dims), rows, ex.routed)
+        if side is None:
+            buf.act[:rows, top_k] = ex.shared_act(x, prompt)
+    else:
+        nvx.gate_up(x, ex.routed_experts, buf.plan, buf.act.view(-1, ex.width), rows, skip=ex.routed, tile=tile)
+        if side is None:
+            buf.act[:rows, top_k] = ex.shared_act(x, prompt)
+        nvx.down(buf.act.view(-1, ex.width), ex.routed_experts, buf.plan, buf.y.view(-1, ex.dims), rows,
+                 skip=ex.routed, tile=tile)
     if side is None:
         buf.y[:rows, top_k] = _shared(ex.shared.down, buf.act[:rows, top_k], prompt, not prompt)
     else:

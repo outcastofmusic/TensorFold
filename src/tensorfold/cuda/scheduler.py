@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import queue
 import threading
+import time
 from collections import deque
 from typing import Any, Callable
 
@@ -56,10 +57,13 @@ class Waiting(queue.PriorityQueue):
 
 
 class Scheduler:
-    def __init__(self, decoder: Any, *, max_streams: int = 4, idle: Callable[[Callable[[], bool]], Any] | None = None
-                 ) -> None:
+    def __init__(self, decoder: Any, *, max_streams: int = 4, idle: Callable[[Callable[[], bool]], Any] | None = None,
+                 gather_s: float = 0.0) -> None:
         self.decoder = decoder
         self.max_streams = max_streams
+        # ``gather_s``: how long an idle worker holds its first request for others arriving with it, so their prompts
+        # share one prompt pass (one read of each layer's expert weights); 0 starts the first request at once
+        self.gather_s = float(gather_s)
         # ``idle(stop)``: the decoder's work once no stream is live (its kept states' disk write), IDLE_DELAY after a
         # request ends; ``stop()`` turns true when a request arrives, and the work then stops between its steps
         self.idle = idle
@@ -243,6 +247,17 @@ class Scheduler:
             if item is not WAKE:
                 return item
 
+    def _gather(self) -> None:
+        """Hold the first request of an idle worker until ``gather_s`` passes or every lane has a request waiting, so
+        requests released together start in one prompt pass. A row's bits do not depend on its pass."""
+
+        deadline = time.monotonic() + self.gather_s
+        while self.waiting.qsize() + 1 < self.max_streams:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.001))
+
     def _loop(self) -> None:
         while True:
             self._yield()
@@ -250,6 +265,8 @@ class Scheduler:
             first = self._next() if idle else None                                    # idle: wait for a request
             if idle and first is None:
                 return                                                                # close()
+            if idle and self.gather_s > 0:
+                self._gather()
             done = self._admit(first)
             try:
                 done += self.decoder.round()

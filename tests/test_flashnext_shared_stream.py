@@ -170,7 +170,7 @@ def test_the_forward_passes_its_buffers_prompt_flag(monkeypatch):
     from tensorfold.families.qwen4_exp.cuda import forward
 
     seen = []
-    monkeypatch.setattr(forward.nvfp4_moe, "moe", lambda *a, prompt_pass: seen.append(prompt_pass))
+    monkeypatch.setattr(forward.nvfp4_moe, "moe", lambda *a, prompt_pass, **_: seen.append(prompt_pass))
     layer = SimpleNamespace(moe=SimpleNamespace(experts=SimpleNamespace(kernel="nvfp4"), router=None))
     w = SimpleNamespace(cfg=SimpleNamespace(top_k=TOP_K, experts=3, moe_width=NI, hidden=D), comm=None)
     for prefill in (False, True):

@@ -36,7 +36,9 @@ void plan(const at::Tensor& picks, int64_t pairs, int64_t experts, int64_t tile,
   TORCH_CHECK(picks.is_contiguous() && picks.numel() >= pairs, "picks: contiguous, one id a pair");
   for (const auto* t : {&members, &items, &counts, &rank, &hist}) check(*t, "plan buffer", at::kInt);
   TORCH_CHECK(members.numel() >= pairs && counts.numel() >= 2, "plan buffers too small");
-  TORCH_CHECK(tile == 16 || tile == 64, "items hold 16 pairs (decode) or 64 (prefill)");
+  // place_items takes any size; the items buffer is sized for 16 (max_items), so wider items always fit
+  TORCH_CHECK(tile == 16 || tile == 64 || tile == 128,
+              "items hold 16 pairs (decode), 64 (prefill) or 128 (W4A4 prompt experts)");
   experts_plan_cuda(picks, pairs, experts, tile, members, items, counts, rank, hist);
 }
 
