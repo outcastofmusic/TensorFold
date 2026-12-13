@@ -61,7 +61,8 @@ void grouped(const at::Tensor& X0, const at::Tensor& X1, const at::Tensor& TP0, 
     check(ucount, at::kInt, "ucount");
     check(members, at::kInt, "members");
     check(Z, at::kFloat, "Z");
-    TORCH_CHECK(Z.numel() >= mats * SK * P * N, "Z too small");
+    // the staged path runs a program's K splits itself and writes one total a matrix
+    TORCH_CHECK(Z.numel() >= (staged ? mats : mats * SK) * P * N, "Z too small");
     TORCH_CHECK(X0.numel() >= P * K && X1.numel() >= P * K, "X too small");
     c10::cuda::CUDAGuard guard(X0.device());
     TORCH_CHECK(rt == 1 || rt == 2, "rt: 1 or 2 row tiles a block");

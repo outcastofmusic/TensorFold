@@ -32,7 +32,13 @@ from . import kernels as K
 from .weights import DECODE_ROWS, Attention, Dense, Engram, Indexer, Layer, MoE, Weights, gather_engram, pair
 
 PREFILL_ROWS = 2048
-EXL3_WINDOW = 512        # rows a launch of EXL3 experts takes (``_exl3_experts``)
+# rows a launch of EXL3 experts takes (``_exl3_experts``). At 512 a 2,048-row chunk reads every expert's trellis four
+# times (1.59 GB at 3.5 bits each time, 6.8 ms of DRAM at 233 GB/s, a layer); TF_HY4_EXL3_WINDOW=2048 reads it once,
+# in one launch on a fitted scratch (709 MB, where today's 512-row scratch and the chunk's fp32 slots take 731). A row's
+# bits do not depend on its window (the K order is the shape's), so the replies are the same
+EXL3_WINDOW = int(os.environ.get("TF_HY4_EXL3_WINDOW", "512"))
+if EXL3_WINDOW not in (512, 1024, 2048):
+    raise ValueError(f"TF_HY4_EXL3_WINDOW={EXL3_WINDOW}: 512, 1024 or 2048")
 # Engram's norms are nn.RMSNorm without an epsilon, which torch computes with fp32's (1.19e-7) even on bf16 rows, as
 # Tencent's llama.cpp patch spells out. bf16's 2^-7 sat above the streams' mean square (0.002 at layer 1), shrank the
 # query norm, divided the gate logits by about 3 and put layer 1's streams 69% (mean) off transformers' (21 Nov)
@@ -473,8 +479,9 @@ class Engine:
 
     def _exl3_experts(self, ex, lat: torch.Tensor, idx: torch.Tensor, prompt: bool) -> torch.Tensor:
         """EXL3 experts (``TF_HY4_EXL3_EXPERTS``): each row's top-k experts' outputs, fp32 [R * top_k, latent], in
-        windows of EXL3_WINDOW rows (a 2,048-row chunk's scratch would take 1.6 GB of split sums). The SwiGLU rounds
-        and clamps as ``_silu_mul`` does (ACT_BF16)."""
+        windows of EXL3_WINDOW rows. At 512 the full scratch layout (a 2,048-row chunk's would take 1.6 GB of split
+        sums); above it the fitted one (``x3.Scratch`` ``unstaged_rows``), and a call that fits one window returns the
+        scratch's own slots, valid until the next call. The SwiGLU rounds and clamps as ``_silu_mul`` does (ACT_BF16)."""
 
         import math
 
@@ -482,16 +489,21 @@ class Engine:
 
         c = self.c
         rows = lat.shape[0]
+        fitted = EXL3_WINDOW > 512
         if self._x3 is None:
-            self._x3 = x3.Scratch(ex, max(EXL3_WINDOW, DECODE_ROWS), c.top_k, device=lat.device)
-        y = torch.empty((rows * c.top_k, c.latent), dtype=torch.float32, device=lat.device)
+            self._x3 = x3.Scratch(ex, max(EXL3_WINDOW, DECODE_ROWS), c.top_k, device=lat.device,
+                                  unstaged_rows=DECODE_ROWS if fitted else None)
         pick = idx.to(torch.int32).contiguous()
         lat = lat.contiguous()
+        limit = c.swiglu_limit or math.inf
         step = self._x3.rows
+        if fitted and rows <= step:
+            return x3.routed(lat, pick, None, ex, self._x3, None, rows, limit, act_mode=x3.ACT_BF16, prompt=prompt)
+        y = torch.empty((rows * c.top_k, c.latent), dtype=torch.float32, device=lat.device)
         for s in range(0, rows, step):
             r = min(step, rows - s)
-            x3.routed(lat[s:s + r], pick[s:s + r], None, ex, self._x3, None, r, c.swiglu_limit or math.inf,
-                      act_mode=x3.ACT_BF16, prompt=prompt, y=y[s * c.top_k:(s + r) * c.top_k])
+            x3.routed(lat[s:s + r], pick[s:s + r], None, ex, self._x3, None, r, limit, act_mode=x3.ACT_BF16,
+                      prompt=prompt, y=y[s * c.top_k:(s + r) * c.top_k])
         return y
 
     def _layers(self, ids: torch.Tensor, prompt: bool) -> torch.Tensor:

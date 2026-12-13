@@ -819,3 +819,44 @@ def test_exl3_experts_drafted_equals_serial(exl3_weights, goldens, temperature):
     got = draft_decode(e, prompt, prefill(e, prompt, s), 40, s, stop_eos=False, drafter=_Oracle(serial, len(prompt)),
                        allow_copy=False)
     assert got.tokens == serial
+
+
+@pytest.mark.parametrize("rows", [33, 600, 1024])
+def test_exl3_whole_chunk_window_keeps_the_experts_bits(exl3_weights, rows, monkeypatch):
+    """TF_HY4_EXL3_WINDOW=1024 on 1,024-row chunks: one launch on the fitted scratch writes the bits of today's
+    512-row windows (600 rows: two windows today, one with the flag)."""
+
+    from tensorfold.families.hy4_flash.cuda import model
+
+    w, _ = exl3_weights
+    c = w.config
+    g = torch.Generator("cuda").manual_seed(rows)
+    lat = torch.randn(rows, c.latent, device="cuda", generator=g).to(torch.bfloat16)
+    idx = torch.stack([torch.randperm(c.experts, device="cuda", generator=g)[:c.top_k] for _ in range(rows)])
+    wts = torch.rand(rows, c.top_k, device="cuda", generator=g)
+    got = {}
+    for window in (512, 1024):
+        monkeypatch.setattr(model, "EXL3_WINDOW", window)
+        e = _engine(w, max_len=1024, prefill_rows=1024)
+        got[window] = e._experts(w.layers[3].mlp, lat, idx, wts).float()
+    assert e._x3.y.untyped_storage().data_ptr() == e._x3.xg.untyped_storage().data_ptr()
+    assert torch.equal(got[1024].view(torch.int32), got[512].view(torch.int32))
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_exl3_whole_chunk_window_keeps_the_replies(exl3_weights, temperature, monkeypatch):
+    """A 1,500-token prompt in 1,024-row chunks, then 40 serial steps: the same tokens with the window at 1,024 as at 512."""
+
+    from tensorfold.engine.exact_sampling import Sampling
+    from tensorfold.families.hy4_flash.cuda import model
+    from tensorfold.families.hy4_flash.cuda.model import prefill, serial_decode
+
+    w, _ = exl3_weights
+    prompt = torch.randint(10, w.config.vocab - 10, (1500,), generator=torch.Generator().manual_seed(5)).tolist()
+    s = Sampling(seed=3, temperature=temperature)
+    out = {}
+    for window in (512, 1024):
+        monkeypatch.setattr(model, "EXL3_WINDOW", window)
+        e = _engine(w, max_len=2048, prefill_rows=1024)
+        out[window] = serial_decode(e, prefill(e, prompt, s), 40, s, stop_eos=False).tokens
+    assert out[1024] == out[512]

@@ -49,6 +49,8 @@
 #        8.4 GiB less at CONTEXT=262144; empty: whole caches)  HY4_ENGRAM_HOT_GIB=0.5 (GiB of hot Engram rows in
 #        memory; empty: none)  HY4_EXL3_EXPERTS=TandemLLM-Hy4-flash-EXL3-3.5 (a folder under $MODELS: an EXL3 pack
 #        whose routed experts replace the NVFP4 ones; empty: the NVFP4 experts, then set CONTEXT=65536 too)
+#        HY4_EXL3_WINDOW=2048 with EXL3 experts (rows an expert launch takes: a prompt chunk in one launch, each trellis
+#        read once; 512: four launches a chunk)
 # Bolt:  CONTEXT=131072 (a stream's KV is 8 KiB a token)  THINK_BUDGET=8000 (0: none); no disk states, one stream
 # LFM2:  CONTEXT=131072 (KV 20 KiB a token)  THINK_BUDGET=8000 (0: none); one stream, no drafts, no disk states.
 #        LFM Open License v1.0: commercial use is licensed only under US$10M annual revenue
@@ -402,7 +404,7 @@ hy4() {
     # Defaults since 13 Dec: the x3 arm of the port window (tf-runs/hy4-1211/port), 0xBakeer's 3.5-bit EXL3 experts
     # under our v2g-noo trunk, rings and hot Engram rows at 262,144 tokens. Against the NVFP4 experts at 65,536 (noo):
     # coding +1.3 [-5.4, +8.0], assistant -4.0 [-10.5, +2.5], p 0.31, neither a significant loss; weights 70.9 against
-    # 85.8 GiB; drafted 44.7-48.1 tok/s against 43.3-47.1, prefill 714 against 948 tok/s at 8K. Lowest MemAvailable
+    # 85.8 GiB; drafted 44.7-48.1 tok/s against 43.3-47.1, prefill 714 against 948 tok/s at 8K (2,048-row EXL3 windows: 799-803). Lowest MemAvailable
     # 15.9 GiB at a 200K fill with 2 GiB of hot rows; 0.5 GiB is the hit-rate knee (82-83% from 0.5 GiB up) and leaves
     # 1.7 GiB more. NVFP4 experts with rings at 262K fell to 4 GiB available and were killed: with HY4_EXL3_EXPERTS=
     # serve CONTEXT=65536
@@ -412,6 +414,10 @@ hy4() {
     if [ -n "$exl3" ]; then
         [ -e "$MODELS/$exl3/config.json" ] || die "no EXL3 pack at $MODELS/$exl3 (HY4_EXL3_EXPERTS= serves the NVFP4 experts)"
         drafts+=(-e "TF_HY4_EXL3_EXPERTS=$MODELS/$exl3")
+        # 2,048-row windows since 13 Dec: prefill 1.12-1.24x at 8K, 1.26-1.27x at 32K and 128K, greedy hashes 4/4 equal at
+        # each length, drafted decode unchanged (tf-runs/hy4-1211/exl3-prefill). HY4_EXL3_WINDOW=512 restores four launches
+        local window=${HY4_EXL3_WINDOW-2048}
+        [ -z "$window" ] || drafts+=(-e "TF_HY4_EXL3_WINDOW=$window")
     fi
     IMAGE=$(image)
     stop_all
