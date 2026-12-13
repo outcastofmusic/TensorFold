@@ -117,8 +117,9 @@ def headers(model_dir: str | Path, *, rank: int | None = None, files: list[Path]
                 raise ValueError("invalid checkpoint tensor header size")
             entries = json.loads(stream.read(size))
         split = ".rank" in file.name
-        for name, info in entries.items():
-            if name == "__metadata__" or (owner is not None and owner.get(name) != file.name):
+        here = file.relative_to(path).as_posix() if owner is not None else None   # the index's own spelling, which
+        for name, info in entries.items():                                     # names FP4-Local's tensors/ folder
+            if name == "__metadata__" or (owner is not None and owner.get(name) != here):
                 continue
             if name in out:
                 raise ValueError(f"duplicate checkpoint tensor: {name}")

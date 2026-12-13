@@ -74,7 +74,7 @@ avail_mib() { awk '/MemAvailable/{printf "%d", $2 / 1024}' /proc/meminfo; }
 
 uncache() {  # drop the served checkpoints' files from the page cache (they stay on disk)
     local f
-    for f in "$MODELS"/{Qwen3.8-Flash-Next-exl3-3.05bpw,Qwen3.8-Flash-Next-FP4-Local,Qwen4-35B-A3B-NVFP4-radixark,Qwen3.8-27B-exl3-3.00bpw,Qwen3.8-27B-DFlash2,KnowLine-4B-Gen5.5,clef-flash,glm53-flash-mosaic-12l,glm53-flash-sushi-experts-mosaic-dense,GLM-5.3-Flash-DFlash*,Nemotron-3.5-Bolt-74B-A9B-24GB*,LFM2.5-24B-A2B-FP8,NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4,Hy4-flash-NVFP4,d1-3B}/*.safetensors \
+    for f in "$MODELS"/{Qwen3.8-Flash-Next-exl3-3.05bpw,Qwen3.8-Flash-Next-FP4-Local,Qwen4-35B-A3B-NVFP4-radixark,Qwen4-35B-A3B-NVFP4-radixark-c1,Qwen3.8-27B-exl3-3.00bpw,Qwen3.8-27B-DFlash2,KnowLine-4B-Gen5.5,clef-flash,glm53-flash-mosaic-12l,glm53-flash-sushi-experts-mosaic-dense,GLM-5.3-Flash-DFlash*,Nemotron-3.5-Bolt-74B-A9B-24GB*,LFM2.5-24B-A2B-FP8,NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4,Hy4-flash-NVFP4,d1-3B}/*.safetensors \
              "$MODELS"/Qwen3.8-Flash-Next-FP4-Local/tensors/*.safetensors \
              "${QWEN_MODEL:-}"/*.safetensors "${QWEN_FP4_MODEL:-}"/*.safetensors "${QWEN4_MODEL:-}"/*.safetensors "${QWEN27_MODEL:-}"/*.safetensors "$GUARD_MODEL"/*.safetensors \
              "${GLM_MODEL:-}"/*.safetensors "${BOLT_MODEL:-}"/*.safetensors "${LFM2_MODEL:-}"/*.safetensors \
