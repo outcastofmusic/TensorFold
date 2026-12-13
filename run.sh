@@ -39,13 +39,14 @@
 # Qwen FP4-Local: Qwen's settings, VISION=0 by default (the image tower run.sh converts belongs to the EXL3 pack)
 # Qwen4-35B: Qwen's settings, text only (VISION is ignored until the tower is ported)
 # Qwen 27B: CONTEXT=262144 (KV 64 KiB a token)  PARALLEL=8 (1: one stream)  THINK_BUDGET=8000 (0: none); no guard, no disk states
-# Hy4:   CONTEXT=65536  THINK_BUDGET=8000  HY4_DRAFT_HEAD=nvfp4  HY4_ADAPTIVE=1  HY4_FLOOR=0.15  HY4_KEYED=1  HY4_DEPTH=5
+# Hy4:   CONTEXT=262144  THINK_BUDGET=8000  HY4_DRAFT_HEAD=nvfp4  HY4_ADAPTIVE=1  HY4_FLOOR=0.15  HY4_KEYED=1  HY4_DEPTH=5
 #        HY4_COPY=qwen (glm: GLM's copy rule)  HY4_TRUNK=Hy4-flash-trunk-v2g (a folder under $MODELS: NVFP4 trunk
 #        from the BF16 release; empty: the pack's own)  HY4_TRUNK_ONLY= / HY4_TRUNK_SKIP=o_proj with the default trunk
 #        (regexes over projection names: which of the folder's take effect)
-#        HY4_DECODE_ROWS=32 (16: copy windows stop at 16 rows)  HY4_RING= (1: sliding layers keep 2,560-row rings,
-#        8.4 GiB less at CONTEXT=262144)  HY4_ENGRAM_HOT_GIB= (GiB of hot Engram rows in memory; unset: none)
-#        HY4_EXL3_EXPERTS= (a folder under $MODELS: an EXL3 pack whose routed experts replace the NVFP4 ones)
+#        HY4_DECODE_ROWS=32 (16: copy windows stop at 16 rows)  HY4_RING=1 (sliding layers keep 2,560-row rings,
+#        8.4 GiB less at CONTEXT=262144; empty: whole caches)  HY4_ENGRAM_HOT_GIB=0.5 (GiB of hot Engram rows in
+#        memory; empty: none)  HY4_EXL3_EXPERTS=TandemLLM-Hy4-flash-EXL3-3.5 (a folder under $MODELS: an EXL3 pack
+#        whose routed experts replace the NVFP4 ones; empty: the NVFP4 experts, then set CONTEXT=65536 too)
 # Bolt:  CONTEXT=131072 (a stream's KV is 8 KiB a token)  THINK_BUDGET=8000 (0: none); no disk states, one stream
 # LFM2:  CONTEXT=131072 (KV 20 KiB a token)  THINK_BUDGET=8000 (0: none); one stream, no drafts, no disk states.
 #        LFM Open License v1.0: commercial use is licensed only under US$10M annual revenue
@@ -376,19 +377,26 @@ hy4() {
     [ -z "${HY4_TRUNK_ONLY:-}" ] || drafts+=(-e "TF_HY4_TRUNK_ONLY=$HY4_TRUNK_ONLY")
     [ -z "$skip" ] || drafts+=(-e "TF_HY4_TRUNK_SKIP=$skip")
     [ -z "${HY4_DECODE_ROWS:-}" ] || drafts+=(-e "TF_HY4_DECODE_ROWS=$HY4_DECODE_ROWS")
-    [ -z "${HY4_RING:-}" ] || drafts+=(-e "TF_HY4_SLIDING_RING=$HY4_RING")
-    [ -z "${HY4_ENGRAM_HOT_GIB:-}" ] || drafts+=(-e "TF_HY4_ENGRAM_HOT_GIB=$HY4_ENGRAM_HOT_GIB")
-    if [ -n "${HY4_EXL3_EXPERTS:-}" ]; then
-        [ -e "$MODELS/$HY4_EXL3_EXPERTS/config.json" ] || die "no EXL3 pack at $MODELS/$HY4_EXL3_EXPERTS"
-        drafts+=(-e "TF_HY4_EXL3_EXPERTS=$MODELS/$HY4_EXL3_EXPERTS")
+    # Defaults since 13 Dec: the x3 arm of the port window (tf-runs/hy4-1211/port), 0xBakeer's 3.5-bit EXL3 experts
+    # under our v2g-noo trunk, rings and hot Engram rows at 262,144 tokens. Against the NVFP4 experts at 65,536 (noo):
+    # coding +1.3 [-5.4, +8.0], assistant -4.0 [-10.5, +2.5], p 0.31, neither a significant loss; weights 70.9 against
+    # 85.8 GiB; drafted 44.7-48.1 tok/s against 43.3-47.1, prefill 714 against 948 tok/s at 8K. Lowest MemAvailable
+    # 15.9 GiB at a 200K fill with 2 GiB of hot rows; 0.5 GiB is the hit-rate knee (82-83% from 0.5 GiB up) and leaves
+    # 1.7 GiB more. NVFP4 experts with rings at 262K fell to 4 GiB available and were killed: with HY4_EXL3_EXPERTS=
+    # serve CONTEXT=65536
+    local ring=${HY4_RING-1} hot=${HY4_ENGRAM_HOT_GIB-0.5} exl3=${HY4_EXL3_EXPERTS-TandemLLM-Hy4-flash-EXL3-3.5}
+    [ -z "$ring" ] || drafts+=(-e "TF_HY4_SLIDING_RING=$ring")
+    [ -z "$hot" ] || drafts+=(-e "TF_HY4_ENGRAM_HOT_GIB=$hot")
+    if [ -n "$exl3" ]; then
+        [ -e "$MODELS/$exl3/config.json" ] || die "no EXL3 pack at $MODELS/$exl3 (HY4_EXL3_EXPERTS= serves the NVFP4 experts)"
+        drafts+=(-e "TF_HY4_EXL3_EXPERTS=$MODELS/$exl3")
     fi
     IMAGE=$(image)
     stop_all
-    # 65,536 tokens: at 131,072 the 89.7 GiB of weights leave the prompt-state store no memory, so no turn reuses its
-    # prefix (tool-eval: ttft 2.59 s, 31 min, responsiveness 38); at 65,536 it keeps 2.4 GiB (0.60 s, 17 min, 61), and
-    # 98,304 keeps 0.7 GiB (2026-11-21, notes/tf-runs/hy4-flash-1121 windows 11-12)
+    # 262,144 tokens with the EXL3 experts and rings (x3 keeps 8 prompt states in 4.0 GiB there). With the NVFP4
+    # experts, 65,536: at 131,072 their 89.7 GiB leave the prompt-state store no memory (2026-11-21, hy4-flash-1121)
     serve tensorfold-hy4 "${drafts[@]}" -- "$model" --host 127.0.0.1 --port "$PORT" --name hy4-flash \
-        --context "${CONTEXT:-65536}" --max-tokens "${CONTEXT:-65536}" --temperature 0.9 --top-p 1.0 \
+        --context "${CONTEXT:-262144}" --max-tokens "${CONTEXT:-262144}" --temperature 0.9 --top-p 1.0 \
         "${budget[@]}" ${EXTRA:-}
     wait_ready tensorfold-hy4 "$PORT" || failed tensorfold-hy4
 }
