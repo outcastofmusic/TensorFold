@@ -59,11 +59,11 @@ def main() -> None:
     inner_attention = K.attention
     seen: dict = {}
 
-    def attention(qa, cache, lo, cnt, sel, tok, sinks, scale, out, scratch=None):
+    def attention(qa, cache, lo, cnt, sel, tok, sinks, scale, out, scratch=None, wrap=0):
         if cache.data_ptr() == e.latent[0].data_ptr() and seen.get("on"):      # layer 0's call
             seen[seen["on"]] = {"qa": qa.clone(), "lo": lo.clone(), "cnt": cnt.clone(), "sel": sel.clone(),
                                 "cache": cache[:at + 1].clone()}
-        return inner_attention(qa, cache, lo, cnt, sel, tok, sinks, scale, out, scratch)
+        return inner_attention(qa, cache, lo, cnt, sel, tok, sinks, scale, out, scratch, wrap)
 
     MM.K.attention = attention
 

@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from ..config import SPARSE, Config
-from ..engram import Hasher, RowReader
+from ..engram import HOT_GIB, Hasher, RowReader
 
 # calls of up to this many rows run the decode kernels, prompt chunks the prompt kernels. At 32 a copy window grows to
 # 32 rows, and every decode kernel keeps a row's bits at any width up to it: rewrite 76.6 -> 83.6 tok/s with replies
@@ -259,11 +259,11 @@ def _fp8_block_dense(w: torch.Tensor, s: torch.Tensor, block: int = 128) -> torc
 class _Reader:
     """Checkpoint tensors by name, each read once; ``left`` names what nothing read."""
 
-    def __init__(self, model_dir: Path, device: str) -> None:
+    def __init__(self, model_dir: Path, device: str, experts: bool = True) -> None:
         from tensorfold.families.qwen3_5.cuda.weights import _Tensors
 
         skip = (lambda n: n.startswith(("vit.", "model.vit.", "model.dfly_layers.", "mtp."))
-                or "engram_layer.multi_head_embedding" in n)
+                or "engram_layer.multi_head_embedding" in n or (not experts and ".mlp.experts." in n))
         self.t = _Tensors(model_dir, device, skip=skip)
 
     def __contains__(self, name: str) -> bool:
@@ -279,34 +279,43 @@ class _Reader:
         self.t.close()
 
 
+def trunk_files(folder: str | None) -> list[Path]:
+    """The trunk folder's safetensors files (``TF_HY4_TRUNK``), refused when it holds none."""
+
+    files = sorted(Path(folder).glob("*.safetensors")) if folder else []
+    if folder and not files:
+        raise ValueError(f"TF_HY4_TRUNK={folder}: no safetensors files there")
+    return files
+
+
+def trunk_filter(only: str | None = None, skip: str | None = None):
+    """Whether projection ``name`` takes the trunk folder's replacement.
+
+    TF_HY4_TRUNK_ONLY / TF_HY4_TRUNK_SKIP: regular expressions over projection names (``model.layers.7.
+    self_attn.o_proj``, ``lm_head``) that take a folder's replacement, or keep the checkpoint's: one class of a trunk
+    folder at a time (a sensitivity window), or a folder's layout less its sensitive tensors."""
+
+    import os
+    import re
+
+    only = os.environ.get("TF_HY4_TRUNK_ONLY") if only is None else only
+    skip = os.environ.get("TF_HY4_TRUNK_SKIP") if skip is None else skip
+    keep, drop = (re.compile(only) if only else None), (re.compile(skip) if skip else None)
+    return lambda name: ((keep is None or keep.search(name) is not None)
+                         and (drop is None or drop.search(name) is None))
+
+
 class _Trunk:
     """NVFP4 replacements for the checkpoint's projections (``tools/hy4_trunk.py`` writes them from the BF16 release):
     ``<name>.weight`` codes, ``.weight_scale`` e4m3 and ``.weight_scale_2`` fp32 by the checkpoint's own names."""
 
     def __init__(self, folder: str | None, device: str, only: str | None = None, skip: str | None = None) -> None:
-        import os
-        import re
-
         from tensorfold.cuda.direct_read import SafeTensors
 
         self.device = device
-        # TF_HY4_TRUNK_ONLY / TF_HY4_TRUNK_SKIP: regular expressions over projection names (``model.layers.7.
-        # self_attn.o_proj``, ``lm_head``) that take a folder's replacement, or keep the checkpoint's: one class of
-        # a trunk folder at a time (a sensitivity window), or a folder's layout less its sensitive tensors
-        only = os.environ.get("TF_HY4_TRUNK_ONLY") if only is None else only
-        skip = os.environ.get("TF_HY4_TRUNK_SKIP") if skip is None else skip
-        self.only = re.compile(only) if only else None
-        self.skip = re.compile(skip) if skip else None
-        files = sorted(Path(folder).glob("*.safetensors")) if folder else []
-        if folder and not files:
-            raise ValueError(f"TF_HY4_TRUNK={folder}: no safetensors files there")
+        self.taken = trunk_filter(only, skip)
+        files = trunk_files(folder)
         self.t = SafeTensors(files) if files else None
-
-    def taken(self, name: str) -> bool:
-        """Whether the filters let projection ``name`` take the folder's replacement."""
-
-        return ((self.only is None or self.only.search(name) is not None)
-                and (self.skip is None or self.skip.search(name) is None))
 
     def __contains__(self, name: str) -> bool:
         return self.t is not None and name + ".weight" in self.t and self.taken(name)
@@ -338,19 +347,23 @@ class _Trunk:
 
 
 def load(model_dir: str | Path, device: str = "cuda", *, layers: int | None = None,
-         trunk: str | None = None) -> Weights:
+         trunk: str | None = None, exl3_experts: str | None = None) -> Weights:
     """The checkpoint's text model on ``device`` (``layers``: the first so many, for tests and probes). ``trunk``
-    (default ``TF_HY4_TRUNK``) names a folder of NVFP4 projections that replace the checkpoint's bf16 or FP8 ones."""
+    (default ``TF_HY4_TRUNK``) names a folder of NVFP4 projections that replace the checkpoint's bf16 or FP8 ones.
+    ``exl3_experts`` (default ``TF_HY4_EXL3_EXPERTS``) names an EXL3 pack whose routed experts replace the
+    checkpoint's: ExLlamaV3's per-expert ``trellis``, ``suh``, ``svh`` and codebook marker (``exl3_experts``)."""
 
     import os
 
     model_dir = Path(model_dir)
     cfg = Config.read(model_dir)
     cuda = torch.device(device).type == "cuda"
-    r = _Reader(model_dir, device)
+    x3 = exl3_experts if exl3_experts is not None else os.environ.get("TF_HY4_EXL3_EXPERTS") or None
+    r = _Reader(model_dir, device, experts=not x3)
     q = _Trunk(trunk if trunk is not None else os.environ.get("TF_HY4_TRUNK") or None, device)
+    x = _Exl3Pack(x3) if x3 else None
     try:
-        w = _build(model_dir, cfg, r, device, cuda, layers, q)
+        w = _build(model_dir, cfg, r, device, cuda, layers, q, x)
         if layers is None:
             left = [n for n in r.left() if not n.startswith("model.layers.") or int(n.split(".")[2]) < cfg.layers]
             if left:
@@ -358,13 +371,15 @@ def load(model_dir: str | Path, device: str = "cuda", *, layers: int | None = No
     finally:
         r.close()
         q.close()
+        if x is not None:
+            x.close()
     if cuda:
         torch.cuda.empty_cache()
     return w
 
 
 def _build(model_dir: Path, cfg: Config, r: _Reader, device: str, cuda: bool, count: int | None,
-           trunk: _Trunk) -> Weights:
+           trunk: _Trunk, x3: _Exl3Pack | None = None) -> Weights:
     from tensorfold.cuda.nvfp4.linear import Fp4Linear, Fp8BlockLinear
 
     from .kernels import Head4, RowF8
@@ -436,7 +451,8 @@ def _build(model_dir: Path, cfg: Config, r: _Reader, device: str, cuda: bool, co
         if cfg.moe(i):
             mlp = MoE(router=bf16(m + "gate.weight"), bias=f32(m + "gate.e_score_correction_bias"),
                       pre=lin(m + "routed_expert_down_proj"), post=lin(m + "routed_expert_up_proj"),
-                      experts=_experts(r, m + "experts.", cfg, cuda), s_gate=lin(m + "shared_experts.gate_proj"),
+                      experts=(x3.experts(m + "experts.", cfg, device) if x3 is not None
+                               else _experts(r, m + "experts.", cfg, cuda)), s_gate=lin(m + "shared_experts.gate_proj"),
                       s_up=lin(m + "shared_experts.up_proj"), s_down=lin(m + "shared_experts.down_proj"),
                       combine_norm=bf16(m + "combine_output_norm.weight"))
         else:
@@ -450,8 +466,9 @@ def _build(model_dir: Path, cfg: Config, r: _Reader, device: str, cuda: bool, co
             hasher = Hasher(lookup, cfg.engram_sizes[j], seed=cfg.engram_seed, layer_id=i + 1,
                             ngram=cfg.engram_ngram, heads=cfg.engram_heads, pad=cfg.pad)
             heads_n = len(cfg.engram_sizes[j])
+            hot = int(HOT_GIB * (1 << 30)) // len(cfg.engram_layers)
             eg = Engram(hasher=hasher, table=_table(model_dir, e + "multi_head_embedding.embedding", hasher.rows,
-                                                    cfg.engram_dim),
+                                                    cfg.engram_dim, hot),
                         head_norms=torch.stack([f32(e + f"lookup_per_head_norms.{h}.weight") for h in range(heads_n)]),
                         value=lin(e + "value_proj", bias=True),
                         keys=[lin(e + f"key_projs.{s}", bias=True) for s in range(cfg.hc)],
@@ -502,13 +519,64 @@ def _experts(r: _Reader, prefix: str, cfg: Config, cuda: bool):
     return nvx.make(gate, up, down, limit=cfg.swiglu_limit)
 
 
-def _table(model_dir: Path, name: str, rows: int, dim: int):
+class _Exl3Pack:
+    """Routed experts from an EXL3 pack (0xBakeer's TandemLLM-Hy4-flash-EXL3 packs, or a requant of ours): each
+    expert's gate, up and down as ExLlamaV3 stores them, ``<prefix>.<e>.<proj>.trellis`` int16 [K/16, N/16, 16 bits],
+    ``suh`` fp16 [K], ``svh`` fp16 [N] and a marker tensor naming the codebook (``mul1``, ``mcg``, or none: 3inst).
+    The checkpoint's own experts are never read. On CUDA the grouped EXL3 kernels (``cuda/exl3/experts.py``) read the
+    trellises as stored; on the CPU each expert decodes to fp32 by the numpy reference (``cuda/exl3/format.py``)."""
+
+    def __init__(self, folder: str) -> None:
+        from tensorfold.cuda.direct_read import SafeTensors
+
+        files = sorted(f for f in Path(folder).glob("*.safetensors") if not f.name.startswith("engram."))
+        if not files:
+            raise ValueError(f"TF_HY4_EXL3_EXPERTS={folder}: no safetensors files there")
+        self.t = SafeTensors(files)
+
+    def codebook(self, name: str) -> str:
+        for cb in ("mul1", "mcg"):
+            if f"{name}.{cb}" in self.t:
+                return cb
+        return "3inst"
+
+    def experts(self, prefix: str, cfg: Config, device: str):
+        """A layer's routed experts: ``Exl3RoutedExperts`` on CUDA, fp32 (gate, up, down) [E, N, K] on the CPU."""
+
+        from tensorfold.cuda.exl3 import experts as x3
+        from tensorfold.cuda.exl3 import format as fmt
+
+        cb = self.codebook(f"{prefix}0.gate_proj")
+        if f"{prefix}0.gate_proj.trellis" not in self.t:
+            raise ValueError(f"the EXL3 pack has no expert {prefix}0.gate_proj")
+        mats = {p: [] for p in ("gate_proj", "up_proj", "down_proj")}
+        for e in range(cfg.experts):
+            for proj, out in mats.items():
+                name = f"{prefix}{e}.{proj}"
+                if self.codebook(name) != cb:
+                    raise ValueError(f"{name}: one codebook a layer ({cb})")
+                parts = [self.t.get(f"{name}.{part}", device) for part in ("trellis", "suh", "svh")]
+                if torch.device(device).type == "cuda":
+                    out.append(tuple(t.contiguous() for t in parts))
+                else:
+                    trellis, suh, svh = (t.numpy() for t in parts)
+                    w = fmt.dequantize(trellis, suh, svh, fmt.bits_of(trellis.shape), cb)        # [K, N]: x @ W
+                    out.append(torch.from_numpy(w.T.astype(np.float32)))
+        if torch.device(device).type == "cuda":
+            return x3.prepare(mats["gate_proj"], mats["up_proj"], mats["down_proj"], cb, device)
+        return tuple(torch.stack(mats[p]) for p in ("gate_proj", "up_proj", "down_proj"))
+
+    def close(self) -> None:
+        self.t.close()
+
+
+def _table(model_dir: Path, name: str, rows: int, dim: int, hot_bytes: int = 0):
     """The Engram table named ``name`` read from its file, refused unless it holds the config's row count."""
 
     index = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
     if name + ".weight" not in index:
         raise ValueError(f"no Engram table {name} in model.safetensors.index.json")
-    return RowReader(model_dir / index[name + ".weight"], name, rows, dim)
+    return RowReader(model_dir / index[name + ".weight"], name, rows, dim, hot_bytes)
 
 
 def gather_engram(table, rows: np.ndarray, dim: int) -> torch.Tensor:

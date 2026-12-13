@@ -32,6 +32,7 @@ from . import kernels as K
 from .weights import DECODE_ROWS, Attention, Dense, Engram, Indexer, Layer, MoE, Weights, gather_engram, pair
 
 PREFILL_ROWS = 2048
+EXL3_WINDOW = 512        # rows a launch of EXL3 experts takes (``_exl3_experts``)
 # Engram's norms are nn.RMSNorm without an epsilon, which torch computes with fp32's (1.19e-7) even on bf16 rows, as
 # Tencent's llama.cpp patch spells out. bf16's 2^-7 sat above the streams' mean square (0.002 at layer 1), shrank the
 # query norm, divided the gate logits by about 3 and put layer 1's streams 69% (mean) off transformers' (21 Nov)
@@ -52,6 +53,10 @@ DENSE_GRAPHS = flag("TF_HY4_DENSE_GRAPHS", True)
 ROUTE = flag("TF_HY4_ROUTE", True)
 # a decode call's Engram rows read in the calling thread after queueing every table's reads (``_read_engram``)
 INLINE_READS = flag("TF_HY4_INLINE_READS", True)
+# TF_HY4_SLIDING_RING=1: each of the 30 sliding layers keeps a ring of the widest call plus its window (2,560 rows)
+# where it kept max_len rows: it reads only its last 512 keys. 1,152 B a token and layer, 8.4 GiB at 262,144 tokens.
+# The keys a row reads and their order are the full cache's (``kernels.attention``'s ``wrap``), so the bits are too
+RING = flag("TF_HY4_SLIDING_RING", False)
 
 
 class _Geometry:
@@ -68,10 +73,16 @@ def _silu_mul(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     return (torch.nn.functional.silu(g.float()).to(torch.bfloat16).float() * u.float()).to(torch.bfloat16)
 
 
+def ring_rows(c, prefill_rows: int) -> int:
+    """Rows of a sliding layer's ring (``TF_HY4_SLIDING_RING``): the widest call plus the window."""
+
+    return max(prefill_rows, DECODE_ROWS) + c.window
+
+
 class Engine:
     """One stream's caches: ``forward`` commits a prompt chunk or decode rows, ``sample`` draws the next token."""
 
-    def __init__(self, w: Weights, *, max_len: int = 8192, prefill_rows: int = PREFILL_ROWS):
+    def __init__(self, w: Weights, *, max_len: int = 8192, prefill_rows: int = PREFILL_ROWS, ring: bool | None = None):
         c = self.c = w.config
         self.w = w
         dev = self.device = w.device
@@ -79,7 +90,13 @@ class Engine:
         if max_len % c.index_pool:
             raise ValueError(f"max_len must be a multiple of {c.index_pool}")
         self.max_len, self.prefill_rows = max_len, prefill_rows
-        self.latent = [torch.zeros((max_len, K.LW + K.RW), dtype=torch.bfloat16, device=dev) for _ in w.layers]
+        # a sliding layer's ring holds the widest call's rows and the window before its first: no row a call reads is
+        # overwritten by another row of the same call, and a draft window's rejected rows sit past every kept key
+        span = ring_rows(c, prefill_rows)
+        self.wrap = {i: span for i, layer in enumerate(w.layers)
+                     if (RING if ring is None else ring) and layer.attn.kind != SPARSE and span < max_len}
+        self.latent = [torch.zeros((self.wrap.get(i, max_len), K.LW + K.RW), dtype=torch.bfloat16, device=dev)
+                       for i in range(len(w.layers))]
         self.group_topk = c.index_topk // c.index_pool                           # 512: the open group plus 511
         sparse = [i for i, layer in enumerate(w.layers) if layer.attn.indexer is not None]
         self.tkeys = {i: torch.zeros((max_len, c.index_dim), dtype=torch.bfloat16, device=dev) for i in sparse}
@@ -109,6 +126,8 @@ class Engine:
                                      pin_memory=True) if heads and self.cuda else None)
         self._ahead_pool = ThreadPoolExecutor(1, thread_name_prefix="engram-ahead")
         self._ahead: tuple | None = None
+        self.engram_wait = [0, 0.0]        # decode calls, and the seconds their Engram rows took to stage
+        self._x3 = None                    # the EXL3 experts' scratch, made at their first call
         self._pending: list | None = None      # a prompt chunk's table reads, each awaited before its layer
         # one graph a decode width, captured at its first use. Each keeps the normed rows and watched lists it writes,
         # which a drafter reads after it replays. A shared pool lets one width's temporaries sit in another's kept
@@ -147,14 +166,23 @@ class Engine:
         if n != self.pos or n <= 0:
             raise ValueError(f"no committed state at {n} (the engine is at {self.pos})")
         g = n // self.c.index_pool
-        return {"pos": n, "ids": list(self.ids), "latent": [x[:n].clone() for x in self.latent],
-                "tkeys": {i: t[:n].clone() for i, t in self.tkeys.items()},
+        return {"pos": n, "ids": list(self.ids), "tkeys": {i: t[:n].clone() for i, t in self.tkeys.items()},
+                "latent": [x[self._kept_rows(i, n)] if i in self.wrap else x[:n].clone()
+                           for i, x in enumerate(self.latent)],
                 "gkeys": {i: t[:g].clone() for i, t in self.gkeys.items()}}
+
+    def _kept_rows(self, li: int, n: int) -> torch.Tensor:
+        """A ring layer's rows holding the window's keys before position n: all a later row there reads of it."""
+
+        return torch.arange(max(0, n - self.c.window), n, device=self.device) % self.wrap[li]
 
     def restore(self, st: dict) -> None:
         n = int(st["pos"])
-        for dst, src in zip(self.latent, st["latent"]):
-            dst[:n].copy_(src)
+        for i, (dst, src) in enumerate(zip(self.latent, st["latent"])):
+            if i in self.wrap:
+                dst[self._kept_rows(i, n)] = src
+            else:
+                dst[:n].copy_(src)
         for i, t in st["tkeys"].items():
             self.tkeys[i][:n].copy_(t)
         for i, t in st["gkeys"].items():
@@ -197,6 +225,7 @@ class Engine:
         g = _Geometry()
         pos = g.pos = self._positions(rows)
         g.pos_long = pos.long()
+        g.slot_long = g.pos_long % next(iter(self.wrap.values())) if self.wrap else g.pos_long
         p32 = g.p32 = pos.to(torch.int32)
         dev = pos.device
         g.zeros = torch.zeros_like(p32)
@@ -261,10 +290,11 @@ class Engine:
             qa[:, :, :K.LW] = K.absorb(q[:, :, :heads.nope], a.wk, torch.empty(
                 (rows, heads.heads, K.LW), dtype=torch.bfloat16, device=x.device))
             qa[:, :, K.LW:] = self._rope(q[:, :, heads.nope:], pos, inv)
-        self.latent[li].index_copy_(0, geo.pos_long, lat)
+        wrap = self.wrap.get(li, 0)
+        self.latent[li].index_copy_(0, geo.slot_long if wrap else geo.pos_long, lat)
         lo, cnt, sel, tok = self._keys(li, a, x, qr, pos, prompt)
         o_lat = torch.empty((rows, heads.heads, K.LW), dtype=torch.bfloat16, device=x.device)
-        K.attention(qa, self.latent[li], lo, cnt, sel, tok, a.sinks, heads.qk ** -0.5, o_lat, self.scratch)
+        K.attention(qa, self.latent[li], lo, cnt, sel, tok, a.sinks, heads.qk ** -0.5, o_lat, self.scratch, wrap)
         v = K.expand(o_lat, a.wv, torch.empty((rows, heads.heads, heads.v), dtype=torch.bfloat16, device=x.device))
         if FUSED and x.is_cuda:
             out = K.gate_mul(v, gate)
@@ -426,9 +456,12 @@ class Engine:
                     out[r] += (act.float() @ down[e].float().t()).to(torch.bfloat16).float() * wts[r, k]
             return out.to(torch.bfloat16)
         from tensorfold.cuda import experts as grouped
+        from tensorfold.cuda.exl3 import experts as x3
         from tensorfold.cuda.nvfp4 import experts as nvx
 
         prompt = rows > DECODE_ROWS
+        if isinstance(m.experts, x3.Exl3RoutedExperts):
+            return K.combine(self._exl3_experts(m.experts, lat, idx, prompt).view(rows, c.top_k, c.latent), wts)
         plan = grouped.Plan(rows, c.top_k, c.experts, lat.device, prefill=prompt)
         tile = prompt and rows >= nvx.TILE_ROWS
         grouped.route(idx.to(torch.int32).contiguous(), plan, nvx.TILE_ITEM if tile else nvx.PREFILL_TILE)
@@ -437,6 +470,29 @@ class Engine:
         y = torch.empty((rows * c.top_k, c.latent), dtype=torch.float32, device=lat.device)
         nvx.down(act, m.experts, plan, y, rows, tile=tile)
         return K.combine(y.view(rows, c.top_k, c.latent), wts)
+
+    def _exl3_experts(self, ex, lat: torch.Tensor, idx: torch.Tensor, prompt: bool) -> torch.Tensor:
+        """EXL3 experts (``TF_HY4_EXL3_EXPERTS``): each row's top-k experts' outputs, fp32 [R * top_k, latent], in
+        windows of EXL3_WINDOW rows (a 2,048-row chunk's scratch would take 1.6 GB of split sums). The SwiGLU rounds
+        and clamps as ``_silu_mul`` does (ACT_BF16)."""
+
+        import math
+
+        from tensorfold.cuda.exl3 import experts as x3
+
+        c = self.c
+        rows = lat.shape[0]
+        if self._x3 is None:
+            self._x3 = x3.Scratch(ex, max(EXL3_WINDOW, DECODE_ROWS), c.top_k, device=lat.device)
+        y = torch.empty((rows * c.top_k, c.latent), dtype=torch.float32, device=lat.device)
+        pick = idx.to(torch.int32).contiguous()
+        lat = lat.contiguous()
+        step = self._x3.rows
+        for s in range(0, rows, step):
+            r = min(step, rows - s)
+            x3.routed(lat[s:s + r], pick[s:s + r], None, ex, self._x3, None, r, c.swiglu_limit or math.inf,
+                      act_mode=x3.ACT_BF16, prompt=prompt, y=y[s * c.top_k:(s + r) * c.top_k])
+        return y
 
     def _layers(self, ids: torch.Tensor, prompt: bool) -> torch.Tensor:
         """Every layer over the rows ``ids`` at positions pos..: the final-normed rows [R, D] bf16."""
@@ -567,7 +623,11 @@ class Engine:
             raise ValueError("the KV cache is full")
         self.meta[0] = self.pos
         self.prompt_call = prompt
+        started = time.perf_counter()
         self._stage_engram(tokens)
+        if not prompt:                     # the GPU idles while a decode call's rows come in
+            self.engram_wait[0] += 1
+            self.engram_wait[1] += time.perf_counter() - started
         if self.graphs and not prompt and (rows == 1 or self.graph_widths == "all"):
             self.tok[:rows] = torch.as_tensor(list(tokens), dtype=torch.int32)
             logits = self._graphed(rows)

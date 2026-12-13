@@ -355,9 +355,10 @@ def expand(o_lat: torch.Tensor, wv, out: torch.Tensor) -> torch.Tensor:
 
 @triton.jit
 def _chunks(QA, LC, LO, CNT, SEL, TOK, PO, PM, PL, R, W: tl.constexpr, H: tl.constexpr, scale,
-            HBT: tl.constexpr, KTT: tl.constexpr, CH: tl.constexpr):
+            HBT: tl.constexpr, KTT: tl.constexpr, CH: tl.constexpr, WRAP: tl.constexpr = 0):
     """Program (row, head block, chunk): keys j in [c CH, (c + 1) CH) of row r's list, token(j) = TOK[r, j] when
-    SEL[r] else LO[r] + j, valid for j < CNT[r]; online-softmax partials of the latent values."""
+    SEL[r] else LO[r] + j, valid for j < CNT[r]; online-softmax partials of the latent values. ``WRAP`` > 0: the
+    cache is a ring of that many rows, and LO[r] + j lives at row (LO[r] + j) % WRAP."""
 
     r = tl.program_id(0)
     hb = tl.program_id(1)
@@ -379,7 +380,10 @@ def _chunks(QA, LC, LO, CNT, SEL, TOK, PO, PM, PL, R, W: tl.constexpr, H: tl.con
             j = c * CH + t * KTT + tl.arange(0, KTT)
             ok = j < n
             listed = tl.load(TOK + r * W + j, mask=ok & (sel != 0), other=0)
-            tok = tl.where(sel != 0, listed, lo + j).to(tl.int64)
+            run = lo + j
+            if WRAP > 0:
+                run = run % WRAP
+            tok = tl.where(sel != 0, listed, run).to(tl.int64)
             kv = tl.load(LC + tok[:, None] * 576 + kl[None, :], mask=ok[:, None], other=0.0)
             kp = tl.load(LC + tok[:, None] * 576 + 512 + kr[None, :], mask=ok[:, None], other=0.0)
             s = (tl.dot(q, tl.trans(kv)) + tl.dot(qr, tl.trans(kp))) * scale
@@ -440,31 +444,35 @@ class Scratch:
 
 def attention(qa: torch.Tensor, cache: torch.Tensor, lo: torch.Tensor, cnt: torch.Tensor, sel: torch.Tensor,
               tok: torch.Tensor, sinks: torch.Tensor, scale: float, out: torch.Tensor,
-              scratch: Scratch | None = None) -> torch.Tensor:
+              scratch: Scratch | None = None, wrap: int = 0) -> torch.Tensor:
     """qa [R, H, 576] bf16 over the latent cache [N, 576]: row r reads keys token(j) for j < cnt[r] (``tok[r]`` when
     ``sel[r]``, else lo[r] + j), values the keys' first 512 columns, and the head's sink -> out [R, H, 512] bf16.
+    ``wrap`` > 0: ``cache`` is a sliding layer's ring of ``wrap`` rows, position p at row p % wrap. The keys and
+    their order are the full cache's, so the output's bits are too.
 
     Every key a row lists must be at or before its own position: the caller builds the lists causal."""
 
     rows, heads, _ = qa.shape
     width = tok.shape[1]
     if not qa.is_cuda:
-        return _attention_cpu(qa, cache, lo, cnt, sel, tok, sinks, scale, out)
+        return _attention_cpu(qa, cache, lo, cnt, sel, tok, sinks, scale, out, wrap)
     nch = triton.cdiv(width, CHUNK)
     s = scratch
     if s is None or s.rows < rows or s.heads < heads or s.chunks < nch:
         s = Scratch(rows, heads, nch, qa.device)
     _chunks[(rows, triton.cdiv(heads, HB), nch)](qa, cache, lo, cnt, sel, tok, s.po, s.pm, s.pl, rows, W=width,
-                                                 H=heads, scale=scale, HBT=HB, KTT=KT, CH=CHUNK, num_warps=8,
-                                                 num_stages=ATTN_STAGES)
+                                                 H=heads, scale=scale, HBT=HB, KTT=KT, CH=CHUNK, WRAP=wrap,
+                                                 num_warps=8, num_stages=ATTN_STAGES)
     _merge[(rows, heads)](s.po, s.pm, s.pl, sinks, out, cnt, rows, H=heads, NCH=nch, CH=CHUNK, num_warps=4)
     return out
 
 
-def _attention_cpu(qa, cache, lo, cnt, sel, tok, sinks, scale, out):
+def _attention_cpu(qa, cache, lo, cnt, sel, tok, sinks, scale, out, wrap: int = 0):
     for r in range(qa.shape[0]):
         n = int(cnt[r])
         ids = tok[r, :n].long() if int(sel[r]) else torch.arange(int(lo[r]), int(lo[r]) + n)
+        if wrap and not int(sel[r]):
+            ids = ids % wrap
         keys = cache[ids].float()
         s = qa[r].float() @ keys.t() * scale                                       # [H, n]
         full = torch.cat([s, sinks.float()[:, None]], 1)

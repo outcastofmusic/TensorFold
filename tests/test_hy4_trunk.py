@@ -250,3 +250,39 @@ def test_factors_above_one_lower_the_error(trunk_tool):
     low = trunk_tool.quantize(w, (1.05, 1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7))[3]
     wide = trunk_tool.quantize(w, (1.6, 1.5, 1.4, 1.3, 1.2, 1.1, 1.05, 1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7))[3]
     assert wide < 0.95 * low
+
+
+def test_weight_estimate_counts_the_trunk_s_tensors(trunk_tool, checkpoint, tmp_path, monkeypatch):
+    """The start-up estimate swaps each replaced projection's checkpoint tensors (and its FP8 lane scales) for the
+    trunk's; TF_HY4_TRUNK_SKIP keeps a projection's own bytes."""
+
+    from tensorfold.cuda.capacity import headers
+    from tensorfold.cuda.geometry import size
+    from tensorfold.families.hy4_flash.cuda.app import weight_bytes
+
+    for name in ("TF_HY4_TRUNK_ONLY", "TF_HY4_TRUNK_SKIP", "TF_HY4_ENGRAM_HOT_GIB"):
+        monkeypatch.delenv(name, raising=False)
+    _write_trunk(trunk_tool, checkpoint, tmp_path / "trunk", fp8={"model.layers.0.mlp.down_proj"})
+    pack = headers(checkpoint)
+    mine = headers(tmp_path / "trunk", files=sorted((tmp_path / "trunk").glob("*.safetensors")))
+
+    def own(names):
+        total = 0
+        for n in names:
+            for suffix in (".weight", ".weight_scale_inv"):
+                info = pack.get(n + suffix)
+                if info is not None:
+                    total += size(info, n + suffix)
+                    if suffix == ".weight" and info["dtype"] == "F8_E4M3":
+                        rows, k = info["shape"]
+                        total += -(-rows // 128) * 128 * (k // 64) * 4
+        return total
+
+    def theirs(names):
+        return sum(size(info, t) for t, info in mine.items() if t.rsplit(".", 1)[0] in names)
+
+    base = weight_bytes(checkpoint, trunk="")
+    assert weight_bytes(checkpoint, trunk=str(tmp_path / "trunk")) == base - own(NAMES) + theirs(NAMES)
+    monkeypatch.setenv("TF_HY4_TRUNK_SKIP", "lm_head")
+    kept = [n for n in NAMES if n != "lm_head"]
+    assert weight_bytes(checkpoint, trunk=str(tmp_path / "trunk")) == base - own(kept) + theirs(kept)

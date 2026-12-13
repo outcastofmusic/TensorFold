@@ -210,3 +210,59 @@ def test_prefetched_prefill_equals_chunked_forwards(weights, goldens):
     for s in range(0, len(ids), 7):
         b.forward(ids[s:s + 7], prompt=True)
     assert a.pos == b.pos and all(torch.equal(x[:a.pos], y[:b.pos]) for x, y in zip(a.latent, b.latent))
+
+
+def test_sliding_rings_give_the_full_cache_s_bits(weights):
+    """TF_HY4_SLIDING_RING: each sliding layer keeps a ring of 48 rows (32-row calls plus the 16-key window) where it
+    kept 128. Prompt chunks, one-row steps, a draft window rewound, and a kept state restored into a fresh engine,
+    120 tokens in all, so the rings wrap twice: every call's logits are the full caches' to the bit."""
+
+    import torch
+
+    from tensorfold.families.hy4_flash.cuda.model import ring_rows
+
+    ids = np.random.default_rng(5).integers(3, 400, 120).tolist()
+    full, ring = _engine(weights, max_len=128, prefill_rows=7), _engine(weights, max_len=128, prefill_rows=7, ring=True)
+    assert set(ring.wrap) == {2, 3, 4} and ring.latent[2].shape[0] == ring_rows(ring.c, 7) == 48
+    assert not full.wrap and full.latent[2].shape[0] == 128
+
+    def both(tokens, prompt, every=True):
+        a, b = full.forward(tokens, prompt=prompt, every=every), ring.forward(tokens, prompt=prompt, every=every)
+        assert torch.equal(a, b), f"position {full.pos}"
+
+    for s in range(0, 70, 7):
+        both(ids[s:s + 7], True)
+    for t in ids[70:85]:
+        both([t], False)
+    both(ids[85:90], False)                 # a draft window, three of its rows then rejected
+    full.rewind(3)
+    ring.rewind(3)
+    for t in ids[87:100]:
+        both([t], False)
+    a_state, b_state = full.state(100), ring.state(100)
+    assert _state_bytes(b_state) < _state_bytes(a_state)
+    full.reset()
+    ring = _engine(weights, max_len=128, prefill_rows=7, ring=True)
+    full.restore(a_state)
+    ring.restore(b_state)
+    both(ids[100:107], True)
+    for t in ids[107:120]:
+        both([t], False)
+
+
+def _state_bytes(st: dict) -> int:
+    from tensorfold.families.hy4_flash.cuda.model import Engine
+
+    return Engine.state_bytes(st)
+
+
+def test_ring_estimate_drops_the_sliding_layers_rows():
+    """At 262,144 tokens the 30 sliding layers' rings of 2,560 rows replace 262,144 rows of 1,152 bytes each."""
+
+    from tensorfold.families.hy4_flash.config import Config
+    from tensorfold.families.hy4_flash.cuda.app import cache_bytes
+
+    c = Config.parse(json.loads((FIXTURES / "release_config.json").read_text()))
+    full, ring = cache_bytes(c, 262144, 2048), cache_bytes(c, 262144, 2048, ring=True)
+    assert full - ring == 30 * 1152 * (262144 - 2560)
+    assert cache_bytes(c, 2048, 2048, ring=True) == cache_bytes(c, 2048, 2048)     # a ring as long as the cache: none

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import os
 import struct
+import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -38,6 +40,54 @@ NATIVE_ROWS = 512
 # POSIX_FADV_WILLNEED and reads them in the calling thread. A step's 64 rows took 4.1-5.4 ms on the pool (thread
 # hand-offs, warm or cold) and 0.12 ms warm, 0.7-0.9 ms cold this way (22 Nov, CPU bench). TF_HY4_INLINE_ROWS=0: the pool
 INLINE_ROWS = int(os.environ.get("TF_HY4_INLINE_ROWS", "511"))   # under NATIVE_ROWS: a 32-row window
+# TF_HY4_ENGRAM_HOT_GIB: GiB of hot rows kept in memory, split over the four tables (``HotRows``); 0 (default): none,
+# every row read from the file (the kernel's page cache still keeps what memory allows)
+HOT_GIB = float(os.environ.get("TF_HY4_ENGRAM_HOT_GIB", "0"))
+
+
+class HotRows:
+    """A table's hot rows: a set-associative cache of ``WAYS`` rows a set, a row's set its id modulo the set count.
+
+    A hit marks its row. A miss fills the first unmarked way of its set; when every way is marked, the marks clear and
+    way 0 goes. A filled row starts unmarked, so a row read once leaves before a row read twice: most of a prompt's
+    n-grams occur once and would otherwise push out the rows every reply reads. The idea follows TandemEngine's
+    hot-row cache (``engine/models/flashnext/ple.py`` ``DirectRows``, AGPL-3.0, read for the idea only)."""
+
+    WAYS = 4
+
+    def __init__(self, nbytes: int, width: int) -> None:
+        self.sets = max(1, int(nbytes) // (width * self.WAYS))
+        self.keys = np.full((self.sets, self.WAYS), -1, dtype=np.int64)
+        self.vals = np.zeros((self.sets, self.WAYS, width), dtype=np.uint8)
+        self.mark = np.zeros((self.sets, self.WAYS), dtype=bool)
+        self.lock = threading.Lock()
+
+    def nbytes(self) -> int:
+        return self.keys.nbytes + self.vals.nbytes + self.mark.nbytes
+
+    def lookup(self, ids: np.ndarray, out: np.ndarray) -> np.ndarray:
+        """Distinct row ids -> which are cached; their bytes written to ``out``'s rows."""
+
+        sets = ids % self.sets
+        with self.lock:
+            match = self.keys[sets] == ids[:, None]
+            hit = match.any(1)
+            way = match.argmax(1)
+            self.mark[sets[hit], way[hit]] = True
+            out[hit] = self.vals[sets[hit], way[hit]]
+        return hit
+
+    def fill(self, ids: np.ndarray, rows: np.ndarray) -> None:
+        """Distinct missed row ids and their bytes: one row a set per call (the first), the rest stay uncached."""
+
+        sets = ids % self.sets
+        sets, first = np.unique(sets, return_index=True)
+        with self.lock:
+            full = self.mark[sets].all(1)
+            self.mark[sets[full]] = False
+            way = np.where(full, 0, self.mark[sets].argmin(1))
+            self.keys[sets, way] = ids[first]
+            self.vals[sets, way] = rows[first]
 
 
 @lru_cache(maxsize=1)
@@ -124,8 +174,11 @@ class RowReader:
 
     ITEM: ClassVar[dict[str, int]] = {"F8_E4M3": 1, "BF16": 2}
 
-    def __init__(self, path: Path, name: str, rows: int, dim: int) -> None:
+    def __init__(self, path: Path, name: str, rows: int, dim: int, hot_bytes: int = 0) -> None:
         self._fds: list[int] = []
+        # rows looked up (distinct a call), of them cached, and the seconds spent reading the rest from the file
+        self.stats = {"rows": 0, "hits": 0, "read_s": 0.0}
+        self._counting = threading.Lock()
         self._pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="engram")
         self._closer = weakref.finalize(self, _release, self._fds, self._pool)
         fd = os.open(path, os.O_RDONLY)
@@ -151,6 +204,7 @@ class RowReader:
             # the row scales stay in memory (660 MB a table): a lookup then reads one span a row, not two (a chunk's
             # 32,768 rows 445 -> 232 ms)
             self.scales = np.fromfile(path, dtype=np.float32, count=rows, offset=s0)
+        self.hot = HotRows(hot_bytes, self.wrow) if hot_bytes > 0 else None
 
     @property
     def fp8(self) -> bool:
@@ -172,26 +226,45 @@ class RowReader:
             raise ValueError(f"Engram rows must lie in [0, {self.rows})")
         unique, inverse = np.unique(flat, return_inverse=True)
         codes = np.empty((unique.size, self.wrow), dtype=np.uint8)
+        hit = self.hot.lookup(unique, codes) if self.hot is not None else None
+        missed = unique if hit is None else unique[~hit]
+        started = time.perf_counter()
+        got = codes if hit is None else np.empty((missed.size, self.wrow), dtype=np.uint8)
+        self._read_rows(missed, got)
+        if hit is not None:
+            codes[~hit] = got
+            self.hot.fill(missed, got)
+        with self._counting:                # a prompt chunk's prefetch and its lazy reads can share a table
+            self.stats["read_s"] += time.perf_counter() - started
+            self.stats["rows"] += int(unique.size)
+            self.stats["hits"] += int(unique.size - missed.size)
+        return codes[inverse], None if self.scales is None else self.scales[flat]
+
+    def _read_rows(self, unique: np.ndarray, codes: np.ndarray) -> None:
+        """Distinct ascending rows ``unique`` read from the file into ``codes``."""
+
+        if not unique.size:
+            return
         if unique.size >= NATIVE_ROWS and os.environ.get("TF_HY4_NATIVE_READS", "1") != "0":
             self._native_reads(self.w0 + unique * self.wrow, self.wrow, codes)
-            return codes[inverse], None if self.scales is None else self.scales[flat]
+            return
         reads = self._reads(self.w0 + unique * self.wrow, self.wrow, codes)
         if unique.size <= INLINE_ROWS:      # a decode call: every read queued, then read here in turn
             for fd, off, size, _, _ in reads:
                 os.posix_fadvise(fd, off, size, os.POSIX_FADV_WILLNEED)
             _fill(reads)
-            return codes[inverse], None if self.scales is None else self.scales[flat]
+            return
         batches = min(WORKERS, len(reads))
         if batches > 1:
             list(self._pool.map(_fill, [reads[i::batches] for i in range(batches)]))
         else:
             _fill(reads)
-        return codes[inverse], None if self.scales is None else self.scales[flat]
 
     def nbytes(self) -> int:
-        """Host bytes held: the row scales."""
+        """Host bytes held: the row scales and the hot rows."""
 
-        return 0 if self.scales is None else self.scales.nbytes
+        return ((0 if self.scales is None else self.scales.nbytes)
+                + (0 if self.hot is None else self.hot.nbytes()))
 
     def _native_reads(self, offsets: np.ndarray, width: int, out: np.ndarray) -> None:
         """``_reads``' coalesced spans, read by ``rowread.cpp`` on WORKERS native threads."""

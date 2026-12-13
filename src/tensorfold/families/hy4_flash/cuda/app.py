@@ -141,33 +141,55 @@ class Hy4App(App):
         return {"prompt": self.raw_tok.decode(self.token_ids(body.get("tokens"), "tokens"), skip_special_tokens=False)}
 
 
-def cache_bytes(c, max_len: int, prefill_rows: int) -> int:
-    """Latent rows of every layer, the sparse layers' token and group keys, and a prompt chunk's widest arrays."""
+def cache_bytes(c, max_len: int, prefill_rows: int, ring: bool = False) -> int:
+    """Latent rows of every layer (a sliding layer's ring of ``ring_rows`` with ``ring``), the sparse layers' token and
+    group keys, and a prompt chunk's widest arrays."""
 
-    per_token = c.layers * 576 * 2 + len(c.sparse_layers) * (c.index_dim * 2 + c.index_dim * 2 // c.index_pool)
+    from .model import ring_rows
+
+    rows = ring_rows(c, prefill_rows)
+    rings = c.layers - len(c.sparse_layers) if ring and rows < max_len else 0
+    per_token = ((c.layers - rings) * 576 * 2
+                 + len(c.sparse_layers) * (c.index_dim * 2 + c.index_dim * 2 // c.index_pool))
     groups = max_len // c.index_pool
     chunk = prefill_rows * (c.top_k * (c.moe_width * 2 + c.latent * 4) + 64 * 4 * 512 * 4 + groups * 4 * 2
                             + c.hc * c.hidden * 8)
-    return per_token * max_len + chunk + c.vocab * 4 * 2
+    return per_token * max_len + rings * rows * 576 * 2 + chunk + c.vocab * 4 * 2
 
 
-def weight_bytes(model_dir: Path) -> int:
+def weight_bytes(model_dir: Path, trunk: str | None = None, exl3_experts: str | None = None) -> int:
     """The text model's bytes as loaded: every stored tensor but the vision tower, the drafter and Engram tables (their
     row scales stay on the host, 660 MB a table), plus the lane matmul's fp32 scale per (64 inputs, column) of each
-    block-FP8 projection."""
+    block-FP8 projection. A trunk folder (default ``TF_HY4_TRUNK``) swaps each projection it replaces for its own
+    tensors: v2g without o_proj replaces 6.7 GiB of the pack with 2.8 (89.7 GiB -> 85.8). An EXL3 pack's experts
+    (default ``TF_HY4_EXL3_EXPERTS``) replace the checkpoint's: 77.8 GiB of NVFP4 experts by 60.5 at 3.5 bits."""
 
     from tensorfold.cuda.capacity import headers
     from tensorfold.cuda.geometry import size
 
+    from .weights import trunk_files, trunk_filter
+
+    trunk = os.environ.get("TF_HY4_TRUNK") or None if trunk is None else trunk
+    files = trunk_files(trunk)
+    mine = headers(trunk, files=files) if files else {}
+    taken = trunk_filter()
+    replaced = {n.rsplit(".", 1)[0] for n in mine if n.endswith(".weight") and taken(n.rsplit(".", 1)[0])}
+    x3 = os.environ.get("TF_HY4_EXL3_EXPERTS") or None if exl3_experts is None else exl3_experts or None
     total = 0
+    if x3:
+        files = sorted(f for f in Path(x3).glob("*.safetensors") if not f.name.startswith("engram."))
+        total += sum(size(info, name) for name, info in headers(x3, files=files).items() if ".mlp.experts." in name)
     for name, info in headers(model_dir).items():
         if name.startswith(("vit.", "model.dfly_layers.")) or name.endswith("multi_head_embedding.embedding.weight"):
+            continue
+        if name.rsplit(".", 1)[0] in replaced or (x3 and ".mlp.experts." in name):
             continue
         total += size(info, name)
         if info["dtype"] == "F8_E4M3" and name.endswith(".weight") and len(info["shape"]) == 2:
             n, k = info["shape"]
             total += -(-n // 128) * 128 * (k // 64) * 4
-    return total
+    hot = int(float(os.environ.get("TF_HY4_ENGRAM_HOT_GIB", "0")) * (1 << 30))       # host memory too, one pool
+    return total + hot + sum(size(info, name) for name, info in mine.items() if name.rsplit(".", 1)[0] in replaced)
 
 
 class Hy4Engine:
@@ -181,7 +203,7 @@ class Hy4Engine:
         from tensorfold.cuda.kept_states import Store
 
         from ..config import Config
-        from .model import PREFILL_ROWS, Engine
+        from .model import PREFILL_ROWS, RING, Engine
         from .weights import load
 
         torch.cuda.set_device(0)
@@ -195,13 +217,14 @@ class Hy4Engine:
         free = available_bytes(torch)
         room = free - weights - WORKSPACE
         fit = want
-        while fit > 4096 and cache_bytes(c, fit, PREFILL_ROWS) > room:
+        while fit > 4096 and cache_bytes(c, fit, PREFILL_ROWS, RING) > room:
             fit //= 2
         if fit < want and context_explicit:
-            raise ValueError(f"Hy4-flash needs {(weights + cache_bytes(c, want, PREFILL_ROWS) + WORKSPACE) / gib:.1f}"
-                             f" GiB for its weights and a {want}-token context; {free / gib:.1f} GiB is free above "
+            need = weights + cache_bytes(c, want, PREFILL_ROWS, RING) + WORKSPACE
+            raise ValueError(f"Hy4-flash needs {need / gib:.1f} GiB for its weights and a {want}-token context; "
+                             f"{free / gib:.1f} GiB is free above "
                              f"the memory floor. Pass --context {fit} or free memory")
-        if cache_bytes(c, fit, PREFILL_ROWS) > room:
+        if cache_bytes(c, fit, PREFILL_ROWS, RING) > room:
             raise ValueError(f"Hy4-flash needs {weights / gib:.1f} GiB for its weights; {free / gib:.1f} GiB is free "
                              "above the memory floor")
         self.max_len = fit
@@ -228,6 +251,12 @@ class Hy4Engine:
         kept = (f"up to {self.store.entries} prompt states kept in {self.store.budget / gib:.1f} GiB"
                 if self.store.on else "no prompt states kept")
         kept += ", DFly2 drafts" if self.drafter is not None else ", no DFly2 drafts"
+        if self.e.wrap:
+            kept += f"; sliding layers in rings of {next(iter(self.e.wrap.values()))} rows"
+        hot = sum(layer.engram.table.hot.nbytes() for layer in self.w.layers
+                  if layer.engram is not None and getattr(layer.engram.table, "hot", None) is not None)
+        if hot:
+            kept += f"; {hot / gib:.2f} GiB of hot Engram rows"
         print(f"[tensorfold] Hy4-flash on CUDA: {len(self.w.layers)} layers, {weights / gib:.1f} GiB of weights, "
               f"one stream; {self.max_len}-token cache; {kept}; loaded in {time.perf_counter() - started:.1f}s",
               flush=True)
@@ -276,6 +305,7 @@ class Hy4Engine:
             shown = [t for t in tokens if t not in hide]
             return on_tokens(shown) if shown or not tokens else None
 
+        before = self.engram_counters()
         t0 = time.perf_counter()
         pending = prefill(self.e, prompt, sampling, resume=hit.state if hit is not None else None,
                           keeps=keep_points(prompt, begin, self.marks) if reuse else (), keep=keep,
@@ -285,6 +315,7 @@ class Hy4Engine:
         stats: dict[str, Any] = {"prefill_s": round(prefill_s, 4), "cached": begin, "drafts": drafting,
                                  "prefill_tps": round((len(prompt) - begin) / prefill_s, 2) if prefill_s else 0.0}
         if report([pending]) or (stop_eos and pending in self.eos) or max_tokens <= 1:
+            stats["engram"] = self.engram_delta(before)
             return stats
         if drafting:
             res = draft_decode(self.e, prompt, pending, max_tokens, sampling, stop_eos=stop_eos, on_tokens=report,
@@ -296,7 +327,30 @@ class Hy4Engine:
                                 constraint=constraint, probabilities=probabilities)
         rounds = res.stats["rounds"] if drafting else res.rounds       # a drafted round commits one or more tokens
         stats.update(decode_s=round(res.seconds, 4), rounds=rounds, decode_tps=round(res.tokens_per_second, 2))
+        stats["engram"] = self.engram_delta(before)
         return stats
+
+    def engram_counters(self) -> list[float]:
+        """Totals since load: Engram rows looked up (distinct a call), hot-row hits, seconds reading the files,
+        decode calls, and seconds those calls waited for their rows."""
+
+        totals = [0.0, 0.0, 0.0]
+        for layer in self.w.layers:
+            got = getattr(getattr(layer.engram, "table", None), "stats", None)
+            if got is not None:
+                totals = [totals[0] + got["rows"], totals[1] + got["hits"], totals[2] + got["read_s"]]
+        return totals + [float(self.e.engram_wait[0]), self.e.engram_wait[1]]
+
+    def engram_delta(self, before: list[float]) -> dict[str, Any]:
+        """This request's Engram counters; with hot rows on, the totals since load go to the log as well."""
+
+        now = self.engram_counters()
+        if any(getattr(getattr(layer.engram, "table", None), "hot", None) is not None for layer in self.w.layers):
+            print(f"[tensorfold] engram totals: rows {int(now[0])} hits {int(now[1])} read_s {now[2]:.1f} "
+                  f"decode_calls {int(now[3])} decode_wait_s {now[4]:.1f}", flush=True)
+        rows, hits, read_s, calls, wait_s = (a - b for a, b in zip(now, before))
+        return {"rows": int(rows), "hits": int(hits), "read_ms": round(read_s * 1e3, 1), "decode_calls": int(calls),
+                "decode_wait_ms": round(wait_s * 1e3, 1)}
 
     def follow(self) -> None:
         raise RuntimeError("Hy4-flash runs on one GPU: there is no rank 1 to follow")
