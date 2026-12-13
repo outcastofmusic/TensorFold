@@ -100,7 +100,9 @@ stop_all() {
 
 # The checkout installed into a local image, rebuilt when a source file changes. A boot from it skips pip, and the
 # CUDA extensions and Triton kernels compiled on its first boot stay in the tensorfold-ext volume: 100 s of compiling a
-# boot otherwise.
+# boot otherwise. Each image keeps its extensions in its own /ext/<tag>: every image installs at one dist-packages
+# path, so torch's build command was the same for all of them and ninja compared mtimes only. An image older than
+# the last build then loaded another checkout's kernels (13 Dec gate: Qwen4 ran dev's GDN and failed every request).
 image() {
     local tag old
     # LC_ALL=C: sort order follows the locale, and a systemd unit (en_US.utf8) and a shell (C.UTF-8) hashed the same
@@ -118,7 +120,9 @@ image() {
         docker image inspect "$tag" >/dev/null 2>&1 || die "$tag is missing after its build"
         # only this checkout's older images: another worktree's (or an unlabelled one a test names) stays
         for old in $(docker images --filter "label=tensorfold.src=$SRC" --format '{{.Repository}}:{{.Tag}}' tensorfold-run); do
-            [ "$old" = "$tag" ] || docker rmi "$old" >/dev/null 2>&1 || true
+            [ "$old" = "$tag" ] && continue
+            docker rmi "$old" >/dev/null 2>&1 || true
+            docker run --rm -v tensorfold-ext:/ext "$BASE" rm -rf "/ext/${old#*:}" >/dev/null 2>&1 || true
         done
     fi
     echo "$tag"
@@ -130,7 +134,7 @@ serve() {  # container name, docker flags..., --, tensorfold serve arguments
     while [ "$1" != "--" ]; do flags+=("$1"); shift; done
     shift
     docker run -d --init --name "$name" --gpus all --ipc=host --network host \
-        -v "$MODELS:$MODELS:ro" -v tensorfold-ext:/ext -e TORCH_EXTENSIONS_DIR=/ext -e TRITON_CACHE_DIR=/ext/triton -e HF_HUB_OFFLINE=1 "${flags[@]}" "$IMAGE" \
+        -v "$MODELS:$MODELS:ro" -v tensorfold-ext:/ext -e TORCH_EXTENSIONS_DIR="/ext/${IMAGE##*:}" -e TRITON_CACHE_DIR=/ext/triton -e HF_HUB_OFFLINE=1 "${flags[@]}" "$IMAGE" \
         tensorfold serve "$@" --no-update-check >/dev/null
 }
 
