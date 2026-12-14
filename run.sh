@@ -323,8 +323,14 @@ qwen_fp4() {
 # topk16). TOPK=8 restores the checkpoint's routing; a TF_ENV entry for the same key comes later and wins
 # Idle prompt pieces of 4,096 rows (2,048 unset, +0.7 GiB): cold prefill 1.02x at 8K and 32K, 1.06x at 128K, 1.05x at
 # 258K, greedy replies 16/16 equal (tf-runs/qwen4-1211/prefill, 12 Dec). TF_ENV="TENSORFOLD_PIECE_SCHEDULE=" restores 2,048
+# The MTP head routes 8 experts a token and a request decoding alone gets its own graph slot (14 Dec, user): one stream
+# prose 66.9 vs 64.0, code 107.3 vs 100.7, json 125.8 vs 115.0 tok/s, 8 streams within 1.1%, greedy replies 16/16
+# equal (tf-runs/qwen4-r2/g1). TF_ENV="TENSORFOLD_MTP_MOE_TOPK= TENSORFOLD_LONE_GRAPHS=0" restores both. An EXL3 pack
+# keeps the MTP layer at the served k: its routed scratch holds that k's slots only, and the engine refuses another
 qwen4_35b() {
-    TF_ENV="TENSORFOLD_MOE_TOPK=${TOPK:-16} TENSORFOLD_MOE_TOPK_SCALE=${TOPK_SCALE:-token_alpha} TENSORFOLD_PIECE_SCHEDULE=4096 ${TF_ENV:-}" \
+    local mtp="TENSORFOLD_MTP_MOE_TOPK=8"
+    case "${QWEN4_MODEL:-}" in *EXL3*|*exl3*) mtp="" ;; esac
+    TF_ENV="TENSORFOLD_MOE_TOPK=${TOPK:-16} TENSORFOLD_MOE_TOPK_SCALE=${TOPK_SCALE:-token_alpha} TENSORFOLD_PIECE_SCHEDULE=4096 $mtp TENSORFOLD_LONE_GRAPHS=1 ${TF_ENV:-}" \
     QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark-c1}" VISION=0 KV="${KV:-bf16}" \
         QWEN_DRAFTER="${QWEN4_DRAFTER:-$MODELS/Qwen4-35B-A3B-Dflash2-radixark}" DFLASH2_DEPTH="${DFLASH2_DEPTH-0}" \
         DFLASH2_TAPS="${DFLASH2_TAPS-mix}" qwen qwen4-35b-a3b
