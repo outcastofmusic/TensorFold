@@ -136,7 +136,7 @@ def moe(x: torch.Tensor, xs: torch.Tensor, router_rows: torch.Tensor, ex: MoE4, 
     moe_mod.router(x, router_rows, buf.logits[:rows])
     moe_mod.select(buf.logits[:rows], buf, top_k, ex.routed,
                    experts_ck.TILE_ITEM if w4a4 else nvx.TILE_ITEM if tile else nvx.PREFILL_TILE,
-                   norm_k=getattr(cfg, "norm_k", None))
+                   norm_k=getattr(cfg, "norm_k", None), mass=getattr(cfg, "mass", 0.0))
     if w4a4:
         experts_ck.run(x, ex.ck, buf.plan, buf.act.view(-1, ex.width), buf.y.view(-1, ex.dims), rows, ex.routed)
         if side is None:

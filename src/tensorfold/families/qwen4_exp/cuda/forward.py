@@ -19,8 +19,8 @@ from . import gdn as gdn_mod
 from . import attn_multi, bf16, gdn_io, gdn_multi, glue, hc_b16, nvfp4_moe, qmm
 from . import image_rows
 from .hc_check import fuser as _hc_fuser
-from .state import ATT_ROWS, CAND, Buffers, State, _MoECfg
-from .weight_types import weight_k
+from .state import ATT_ROWS, CAND, Buffers, State, _MoECfg, narrow_moe
+from .weight_types import call_topk, weight_k
 from .weights import HC, LayerW, Weights
 
 
@@ -343,20 +343,27 @@ def stage_ple_rows(p, b: Buffers, ids: np.ndarray, at: int = 0, got=None) -> Non
     b.ple_b[rows].copy_(b.ple_hb[rows].view(torch.bfloat16), non_blocking=True)
 
 
-def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int, prompt_only: bool = True) -> tuple:
+def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int, prompt_only: bool = True, *,
+              mtp: bool = False) -> tuple:
     """Routed experts + the shared expert. Returns the pending write-back: (2, slots y, weights) on one GPU, (3, gathered fp32 partials, None) across ranks.
 
-    ``prompt_only`` False: decode rows share the call (``compute_mixed``), so the W4A4 prompt experts stay off."""
+    ``prompt_only`` False: decode rows share the call (``compute_mixed``), so the W4A4 prompt experts stay off.
+    ``mtp``: the MTP head's layer. TENSORFOLD_MTP_MOE_TOPK and TENSORFOLD_MOE_TOPK_DECODE give it and decode windows
+    their own k (``call_topk``) on narrower views of the same buffers (NVFP4 and qmm experts; EXL3 packs refuse them
+    at load)."""
 
     m = layer.moe
-    if getattr(m.experts, "kernel", "qmm") == "nvfp4":      # an NVFP4 checkpoint: the FP4 experts
-        buf = b.moe
-        nvfp4_moe.moe(b.mixed[:R], b.xs_mixed[:R], m.router, m.experts, buf, _MoECfg(w.cfg), prompt_pass=b.prefill,
-                      prompt_only=prompt_only)
-    elif w.x3 is not None:                              # an EXL3 pack: each expert at its own width, one GPU
+    nvfp4 = getattr(m.experts, "kernel", "qmm") == "nvfp4"
+    if not nvfp4 and w.x3 is not None:                  # an EXL3 pack: each expert at its own width, one GPU
         return _exl3_moe(m, w, b, R)
+    k, norm = call_topk(w.cfg, mtp=mtp, prompt=b.prefill)
+    buf = b.moe if k == w.cfg.top_k else narrow_moe(b.moe, k)
+    if nvfp4:                                           # an NVFP4 checkpoint: the FP4 experts
+        nvfp4_moe.moe(b.mixed[:R], b.xs_mixed[:R], m.router, m.experts, buf, _MoECfg(w.cfg, (k, norm)),
+                      prompt_pass=b.prefill, prompt_only=prompt_only)
     else:
-        buf = moe_mod.moe(b.mixed[:R], m.router, m.experts, b.moe, w.cfg.top_k, w.cfg.experts, weight_k(w.cfg))
+        buf = moe_mod.moe(b.mixed[:R], m.router, m.experts, buf, k, w.cfg.experts, norm,
+                          getattr(w.cfg, "topk_mass", 0.0))
     if w.comm is None:
         return 2, buf.y[:R], buf.wts[:R]
     glue.moe_partial(buf.y[:R], buf.wts[:R], b.part_moe, R)
@@ -373,7 +380,8 @@ def _exl3_moe(m, w: Weights, b: Buffers, R: int) -> tuple:
 
     buf = b.moe
     moe_mod.router(b.mixed[:R], m.router, buf.logits[:R])
-    moe_mod.select_rows(buf.logits[:R], buf, w.cfg.top_k, w.cfg.experts, weight_k(w.cfg))
+    moe_mod.select_rows(buf.logits[:R], buf, w.cfg.top_k, w.cfg.experts, weight_k(w.cfg),
+                        getattr(w.cfg, "topk_mass", 0.0))
     if not b.prefill and R <= MOE_WINDOW:
         y = routed(b.mixed[:R], buf.pick[:R], None, m.experts, w.x3.moe, None, R)
         return 2, y.view(R, buf.slots, -1), buf.wts[:R]
@@ -451,7 +459,7 @@ def layer_forward(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R:
     """One decoder layer on b.h[:R]; ``pending`` = the previous MoE's (mode, branch, weights, inject) or None. Returns the new pending write-back."""
 
     _pre_moe(layer, w, segs, b, R, pending, mtp=mtp, context=context, cuts=cuts, tap=tap)
-    moe_mode, a, wts = moe_block(layer, w, b, R)
+    moe_mode, a, wts = moe_block(layer, w, b, R, mtp=mtp)
     return (moe_mode, a, wts, b.inj_m)
 
 
@@ -595,7 +603,8 @@ def compute(w: Weights, segs: Sequence[Seg], b: Buffers, *, logits: bool = True,
 def converges(w: Weights) -> bool:
     """Whether a decode window and a prompt pass can share each layer's expert launch (grouped 4-bit experts, one GPU)."""
 
-    return w.comm is None and getattr(w, "x3", None) is None and all(
+    # a decode window's own k (TENSORFOLD_MOE_TOPK_DECODE) cannot ride the prompt's launch
+    return w.comm is None and getattr(w, "x3", None) is None and not getattr(w.cfg, "decode_top_k", 0) and all(
         getattr(getattr(getattr(layer, "moe", None), "experts", None), "kernel", "qmm") == "qmm" for layer in w.layers)
 
 

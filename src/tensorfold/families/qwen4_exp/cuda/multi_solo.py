@@ -32,14 +32,46 @@ def solo(w, st, capacity, depth, pbuf, copy_rows: int = 0):
     return e
 
 
+def _held(g) -> int:
+    return len(g.main) + len(g.mtp)
+
+
 class Alone:
     def _state_changed(self, st) -> None:
         """Drop graphs before reallocating a slot: graph pointers must never outlive its cache geometry."""
 
-        if not self.planning and self.solo is not None and st is self.solo.st:
-            from .graphs import Graphs
+        if self.planning or self.solo is None:
+            return
+        parked = self.__dict__.get("parked", {})
+        if st is self.solo.st:
+            self._log_drop(self.solo.graphs, "its caches resized")
+            self.solo.graphs = self._new_graphs()
+        elif id(st) in parked:
+            self._log_drop(parked.pop(id(st)), "a parked slot's caches resized")
 
-            self.solo.graphs = Graphs(self.solo, max_rows=self.solo.graph_rows)
+    def _new_graphs(self):
+        """An empty graph set for the slot, in the pool its first set records into (graphs replay one at a time)."""
+
+        from .graphs import Graphs
+
+        return Graphs(self.solo, max_rows=self.solo.graph_rows, pool=self.solo.graphs.pool)
+
+    def _log_drop(self, g, why: str) -> None:
+        if _held(g):
+            print(f"[tensorfold] lone graph slot: {_held(g)} graphs dropped, {why}", flush=True)
+
+    def _repoint(self, st) -> None:
+        """The graph slot becomes ``st``, where kept prompt states fill every spare slot. The old slot's graphs wait
+        in ``parked`` until it is the graph slot again or resizes, and ``st`` takes back any it left there. Before,
+        each re-point dropped every graph (25 of 25 requests, EXL3 at --parallel 4, cc097995)."""
+
+        parked = self.__dict__.setdefault("parked", {})
+        if _held(self.solo.graphs):
+            parked[id(self.solo.st)] = self.solo.graphs
+        self.solo.st = st
+        self.solo.graphs = parked.pop(id(st), None) or self._new_graphs()
+        print(f"[tensorfold] lone graph slot re-pointed: {_held(self.solo.graphs)} graphs ready, "
+              f"{len(parked)} slots parked", flush=True)
 
     def _flush(self, s) -> None:
         """Materialize the shared round's deferred recurrent rows before a graph reads or copies the slot."""
@@ -88,11 +120,12 @@ class Alone:
         target, old = self.solo.st, s.st
         self._flush(s)
         if any(k[1] is target for k in self.kept) and not self._relocate_kept(target, old):
-            self.solo.st = old                   # preserve both prefix chains instead of evicting a kept slot
+            # preserve both prefix chains instead of evicting a kept slot
             if self.planning:
+                self.solo.st = old
                 self.actions.append(["solo", self._index(old)])
             else:
-                self._state_changed(old)
+                self._repoint(old)
             return
         self._drop_kept(target)
         self.free = [f for f in self.free if f is not target]

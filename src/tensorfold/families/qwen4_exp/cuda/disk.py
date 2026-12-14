@@ -28,7 +28,8 @@ from tensorfold.env_flags import flag
 KERNEL_FLAGS = ("TENSORFOLD_PREFILL_ROWS", "TENSORFOLD_PIECE_SCHEDULE", "TENSORFOLD_LONG_PIECE_TOKENS",
                 "TF_QMMF_FUSED_ROWS", "TF_FLASH_STAGE_AHEAD", "TF_FLASHNEXT_F16_FP8", "TENSORFOLD_MOE_TOPK",
                 "TENSORFOLD_MOE_TOPK_SCALE", "TENSORFOLD_PROMPT_EXPERTS_W4A4", "TENSORFOLD_W4A4_MIN_ROWS",
-                "TENSORFOLD_W4A4_KEEP_LAYERS")
+                "TENSORFOLD_W4A4_KEEP_LAYERS", "TENSORFOLD_MOE_TOPK_MASS", "TENSORFOLD_MOE_TOPK_DECODE",
+                "TENSORFOLD_MTP_MOE_TOPK")
 BLOCKS = "disk_blocks"           # a kept snapshot's key: its rows' full blocks on disk (disk_states.blocks)
 
 

@@ -131,12 +131,55 @@ def _rows(t: torch.Tensor, rows: int, keep: int) -> torch.Tensor:
 
 
 class _MoECfg:
-    def __init__(self, c) -> None:
-        self.num_experts_per_tok = c.top_k
-        self.norm_k = weight_k(c)                 # the top experts whose gate mass the weights divide by
+    def __init__(self, c, call: tuple[int, int] | None = None) -> None:
+        """``call``: one MoE call's (k, norm k) from ``call_topk``; None: the served ``top_k`` and its weights."""
+
+        self.num_experts_per_tok, self.norm_k = call or (c.top_k, weight_k(c))   # norm_k: the weights' divisor
+        self.mass = getattr(c, "topk_mass", 0.0)  # TENSORFOLD_MOE_TOPK_MASS (0: off)
         self.num_experts = c.experts
         self.moe_intermediate_size = c.moe_width
         self.hidden_size = c.hidden
+
+
+def narrow_moe(buf: moe_mod.MoEBuffers, top_k: int) -> moe_mod.MoEBuffers:
+    """``buf``'s scratch for calls of ``top_k`` + 1 slots, ``top_k`` at most its own: views of the same memory, made
+    once (graph captures replay the same pointers). ``buf`` itself at its own slot count.
+
+    The kernels read a buffer's slot count from its shape (``plan.slots``, ``wts.shape[1]``), so a narrow call needs
+    contiguous [rows, top_k + 1, ...] tensors; each field's first rows x (top_k + 1) entries hold them."""
+
+    slots = top_k + 1
+    if slots == buf.slots:
+        return buf
+    if slots > buf.slots:
+        raise ValueError(f"a call of {top_k} experts a token does not fit buffers of {buf.slots - 1}")
+    cache = buf.__dict__.setdefault("narrow", {})
+    if slots in cache:
+        return cache[slots]
+    from tensorfold.cuda import experts as grouped
+
+    def head(t: torch.Tensor, *shape: int) -> torch.Tensor:
+        n = int(np.prod(shape))
+        return t.view(-1)[:n].view(*shape)
+
+    rows, plan = buf.rows, buf.plan
+    pairs = rows * slots
+    out = object.__new__(moe_mod.MoEBuffers)
+    out.rows, out.slots, out.logits = rows, slots, buf.logits
+    out.pick, out.wts = head(buf.pick, rows, slots), head(buf.wts, rows, slots)
+    out.act = head(buf.act, rows, slots, buf.act.shape[2])
+    out.y = head(buf.y, rows, slots, buf.y.shape[2])
+    p = object.__new__(grouped.Plan)
+    p.rows, p.slots, p.experts, p.prefill, p.tile = rows, slots, plan.experts, plan.prefill, plan.tile
+    p.members = plan.members[:pairs]
+    p.items = plan.items[:grouped.max_items(pairs, plan.experts, grouped.TILE)]
+    p.counts = plan.counts
+    wide = pairs > grouped.SMALL
+    p.rank = plan.rank[:pairs if wide else 1]
+    p.hist = plan.hist[:-(-pairs // 1024) * plan.experts if wide else 1]
+    out.plan = p
+    cache[slots] = out
+    return out
 
 
 # -- committed state -----------------------------------------------------------------------------------
