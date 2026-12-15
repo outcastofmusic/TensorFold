@@ -147,4 +147,75 @@ def multi_windows(dec, prompt: list[int] = PROMPT, steps: int = 128):
     return start, window, release
 
 
-__all__ = ["ENV", "PROMPT", "check_widths", "enabled", "engine_windows", "multi_windows", "overrides"]
+def _state_tensors(st) -> dict[str, torch.Tensor]:
+    """A slot's committed state by name: what a request that resumes it reads."""
+
+    pos, n, r = st.pos, st.mtp_len, st.ratio
+    out = {"rec": st.rec[st.cur[0] if st.cur else 0], "conv": st.conv, "ple_tail": st.ple_tail}
+    for i, cache in enumerate(st.kc):
+        out[f"k{i}"], out[f"v{i}"] = cache.k[:pos], cache.v[:pos]
+        if cache.quantized:
+            out[f"ks{i}"], out[f"vs{i}"] = cache.ks[:pos], cache.vs[:pos]
+        out[f"ikc{i}"], out[f"pooled{i}"] = st.ikc[i][:pos], st.pooled[i][:pos // r]
+    if hasattr(st, "mtp_kc"):
+        out["mtp_k"], out["mtp_v"] = st.mtp_kc.k[:n], st.mtp_kc.v[:n]
+        out["mtp_ikc"], out["mtp_pooled"] = st.mtp_ikc[:n], st.mtp_pooled[:n // r]
+    return out
+
+
+@torch.no_grad()
+def check_resume(dec, prompt: list[int] = PROMPT, steps: int = 32) -> dict:
+    """A prompt sent twice, each request alone, on ``dec`` as it serves: the second resumes the first's kept prompt
+    end (all but its last token). Its state after the prompt must equal the cold one's bit for bit, and its greedy
+    drafted reply of ``steps`` tokens the cold reply. A difference names the first state tensor that differs (C1's
+    chat prompt replied otherwise warm and alone, 15 Dec, tf-runs/integration-1214/chatprobe)."""
+
+    from tensorfold.cuda.streams import Stream
+
+    salts = ("tensorfold-self-check-a", "tensorfold-self-check-b")
+
+    def run(count: int, salt: str):
+        out: list[int] = []
+        s = Stream(list(prompt), count, None, emit=out.extend, stop_eos=False)
+        s.cache_salt = salt
+        dec.admit(s)
+        state = None
+        while dec.live():
+            done = dec.round()
+            if state is None and any(x is s for x in done):
+                state = {k: v.clone() for k, v in _state_tensors(s.st).items()}
+                state["pos"], state["mtp_len"] = s.st.pos, s.st.mtp_len
+            dec.finish(done)
+        if s.error is not None:
+            raise s.error
+        return s.cached, out, state
+
+    try:
+        c_cached, c_first, cold = run(1, salts[0])
+        w_cached, w_first, warm = run(1, salts[0])
+        diff = None
+        for name in ("pos", "mtp_len"):
+            if diff is None and cold[name] != warm[name]:
+                diff = {"tensor": name, "cold": cold[name], "warm": warm[name]}
+        for name, t in cold.items():
+            if diff is None and isinstance(t, torch.Tensor) and not torch.equal(t, warm[name]):
+                bad = (t.float() != warm[name].float()).nonzero()
+                diff = {"tensor": name, "first_index": bad[0].tolist() if len(bad) else None,
+                        "count": int(len(bad)), "of": int(t.numel())}
+        _, c_reply, _ = run(steps, salts[1])
+        r_cached, w_reply, _ = run(steps, salts[1])
+        first = next((i for i, (a, b) in enumerate(zip(c_reply, w_reply)) if a != b), None)
+        return {"ok": diff is None and c_reply == w_reply and c_first == w_first and w_cached == len(prompt) - 1,
+                "cached": [c_cached, w_cached, r_cached], "first_token_equal": c_first == w_first,
+                "state_diff": diff, "reply_diff_at": first, "steps": steps}
+    finally:
+        for ids, st, snap, _ in list(dec.kept):         # the check's slots go back empty
+            if snap.get("cache_salt") in salts:
+                dec._drop_kept(st)
+                if all(f is not st for f in dec.free):
+                    dec._shrink(st)
+                    dec.free.append(st)
+
+
+__all__ = ["ENV", "PROMPT", "check_resume", "check_widths", "enabled", "engine_windows", "multi_windows",
+           "overrides"]

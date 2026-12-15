@@ -552,6 +552,12 @@ class FlashNextEngine:
         verdict = "passed" if got["ok"] else f"FAILED at {got['first_diff']}: drafting is off, every reply is serial"
         print(f"[tensorfold] self-check: {got['rows_checked']} rows over widths 2-{most} {verdict} "
               f"({time.perf_counter() - started:.1f}s)", flush=True)
+        if self.multi is not None:                   # report only: a resumed prompt that differs keeps drafting on
+            started = time.perf_counter()
+            resumed = self_check.check_resume(self.multi, prompt, steps=steps)
+            self.self_check = {**got, "resume": resumed}
+            print(f"[tensorfold] self-check resume: {'passed' if resumed['ok'] else 'FAILED'} {resumed} "
+                  f"({time.perf_counter() - started:.1f}s)", flush=True)
 
     def _price_windows(self) -> None:
         """StairCut's prior on one stream: each verify window's forward, timed on an empty state."""

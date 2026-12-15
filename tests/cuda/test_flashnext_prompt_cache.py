@@ -329,3 +329,44 @@ def test_marked_states_inside_a_pass_are_fresh_prefills(w, prefill_rows, beside)
         prefill(e, prompt[:p], None)
         assert _same_snap(snap, e.st.snapshot()), p
         assert _same_bits(tail, e.last_streams), p
+
+
+@pytest.mark.parametrize("end_anchor", [False, True])
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("salt", [None, "s1"])
+@pytest.mark.parametrize("sampling", [None, Sampling(seed=77, top_k=20, top_p=0.95)])
+def test_a_prompt_sent_again_alone_replies_as_it_did_cold(w, end_anchor, copy, salt, sampling):
+    """The same prompt twice, each request alone: the second resumes the first's kept prompt end (all but its last
+    token) and must reply as the first did. On C1 the chat prompt drafted alone gave another reply warm (cached 41 of
+    42) than cold, while warm requests under load matched (notes tf-runs/integration-1214/chatprobe)."""
+
+    prompt = _prompt(42, seed=11)
+    dec = MultiDecoder(w, slots=4, capacity=1024, depth=3, confidence=0.3, copy=copy, end_anchor=end_anchor)
+
+    def run():
+        got: list[int] = []
+        s = Stream(list(prompt), 40, sampling, emit=lambda new, got=got: got.extend(new), stop_eos=False)
+        s.cache_salt = salt
+        dec.admit(s)
+        while dec.live():
+            dec.finish(dec.round())
+        assert s.error is None
+        return s, got
+
+    e = Engine(w, capacity=1024, max_rows=8, prefill_rows=CHUNK)
+    want = serial_decode(e, prefill(e, prompt, sampling), 40, sampling, stop_eos=False).tokens
+    cold, out_cold = run()
+    warm, out_warm = run()
+    assert cold.cached == 0 and warm.cached == len(prompt) - 1
+    assert out_cold == want
+    assert out_warm == want
+
+
+@pytest.mark.parametrize("end_anchor", [False, True])
+def test_the_self_check_finds_a_resumed_prompt_exact_and_hands_its_slots_back(w, end_anchor):
+    from tensorfold.families.qwen4_exp.cuda import self_check
+
+    dec = MultiDecoder(w, slots=4, capacity=1024, depth=3, confidence=0.3, end_anchor=end_anchor)
+    got = self_check.check_resume(dec, _prompt(42, seed=11), steps=24)
+    assert got["ok"], got
+    assert got["cached"] == [0, 41, 41] and dec.kept == [] and len(dec.free) == 4
