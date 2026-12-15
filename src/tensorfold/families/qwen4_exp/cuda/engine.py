@@ -534,16 +534,17 @@ class FlashNextEngine:
         # every window a round verifies: an MTP chain's up to depth + 1 rows, a copy's up to copy_rows (upstream
         # 3e3f895e: a path picked by row count changed bits once verify windows grew past 16 rows)
         most = max(self.depth + 1, getattr(self, "copy_rows", 0))
-        widths, steps = range(2, most + 1), max(32, 2 * most)
+        prompt, longer = self_check.overrides()
+        widths, steps = range(2, most + 1), max(32, 2 * most, longer)
         if self.multi is not None:
-            start, window, release = self_check.multi_windows(self.multi, steps=steps)
+            start, window, release = self_check.multi_windows(self.multi, prompt, steps=steps)
             try:
                 got = self_check.check_widths(start, window, widths=widths, steps=steps)
             finally:
                 release()
         else:
             try:
-                got = self_check.check_widths(*self_check.engine_windows(self.e), widths=widths, steps=steps)
+                got = self_check.check_widths(*self_check.engine_windows(self.e, prompt), widths=widths, steps=steps)
             finally:
                 self.e.reset()
         self.drafts_ok = got["ok"]

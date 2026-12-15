@@ -67,3 +67,23 @@ def test_a_rollback_that_keeps_a_rejected_row_fails():
     fake = Fake(leak=True)
     got = check_widths(fake.start, fake.window, widths=range(2, 8), steps=24)
     assert not got["ok"] and got["first_diff"]["kept"] < got["first_diff"]["width"]
+
+
+def test_the_overrides_name_a_prompt_and_steps(monkeypatch, tmp_path):
+    import json
+
+    import pytest
+
+    from tensorfold.families.qwen4_exp.cuda import self_check
+
+    monkeypatch.delenv("TENSORFOLD_SELF_CHECK_IDS", raising=False)
+    monkeypatch.delenv("TENSORFOLD_SELF_CHECK_STEPS", raising=False)
+    assert self_check.overrides() == (self_check.PROMPT, 0)
+    ids = tmp_path / "ids.json"
+    ids.write_text(json.dumps([1, 2, 3]))
+    monkeypatch.setenv("TENSORFOLD_SELF_CHECK_IDS", str(ids))
+    monkeypatch.setenv("TENSORFOLD_SELF_CHECK_STEPS", "192")
+    assert self_check.overrides() == ([1, 2, 3], 192)
+    monkeypatch.setenv("TENSORFOLD_SELF_CHECK_STEPS", "many")
+    with pytest.raises(ValueError):
+        self_check.overrides()

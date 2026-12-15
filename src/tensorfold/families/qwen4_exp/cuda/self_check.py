@@ -28,6 +28,27 @@ def enabled() -> bool:
     return flag(ENV)
 
 
+def overrides() -> tuple[list[int], int]:
+    """(prompt ids, steps): TENSORFOLD_SELF_CHECK_IDS names a JSON list of token ids to check from in place of
+    ``PROMPT``, and TENSORFOLD_SELF_CHECK_STEPS a step count, the larger of it and the widths' own wins. A difference
+    a real reply meets deep in its context needs both (C1's chat prompt, rows 42-234, 15 Dec)."""
+
+    import json
+    import os
+
+    path = os.environ.get(ENV + "_IDS", "").strip()
+    steps = os.environ.get(ENV + "_STEPS", "").strip()
+    if steps and not steps.isdecimal():
+        raise ValueError(f"{ENV}_STEPS: a step count, not {steps!r}")
+    if not path:
+        return PROMPT, int(steps or 0)
+    with open(path) as f:
+        ids = json.load(f)
+    if not ids or not all(isinstance(i, int) for i in ids):
+        raise ValueError(f"{ENV}_IDS: {path} holds no list of token ids")
+    return ids, int(steps or 0)
+
+
 @torch.no_grad()
 def check_widths(start: Callable[[], int], window: Callable[..., torch.Tensor], *, widths: Iterable[int],
                  steps: int = 32) -> dict:
@@ -126,4 +147,4 @@ def multi_windows(dec, prompt: list[int] = PROMPT, steps: int = 128):
     return start, window, release
 
 
-__all__ = ["ENV", "PROMPT", "check_widths", "enabled", "engine_windows", "multi_windows"]
+__all__ = ["ENV", "PROMPT", "check_widths", "enabled", "engine_windows", "multi_windows", "overrides"]
