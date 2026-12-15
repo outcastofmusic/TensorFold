@@ -73,6 +73,20 @@ class Alone:
         print(f"[tensorfold] lone graph slot re-pointed: {_held(self.solo.graphs)} graphs ready, "
               f"{len(parked)} slots parked", flush=True)
 
+    def _solo_ready(self, s) -> bool:
+        """Whether ``s`` would run through graphs already recorded: it is in the graph slot, the slot holds no kept
+        state or a spare can take it, or its own slot's set is parked. Otherwise the lone round would re-point to an
+        empty set and record each window size mid-reply (about 0.155 s a recording): on C1 the JSON reply that met
+        two re-points ran at 74 tok/s against 109-114 on the shared rounds (notes tf-runs/integration-1214/c1split),
+        so the shared rounds take it."""
+
+        target = self.solo.st
+        if s.st is target or id(s.st) in self.__dict__.get("parked", {}):
+            return True
+        if not any(k[1] is target for k in self.kept):
+            return True
+        return any(f is not target and f is not s.st for f in self.free)
+
     def _flush(self, s) -> None:
         """Materialize the shared round's deferred recurrent rows before a graph reads or copies the slot."""
 

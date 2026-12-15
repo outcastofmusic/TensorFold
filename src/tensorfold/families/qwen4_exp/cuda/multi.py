@@ -467,7 +467,7 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         use_solo = solo_sid is not None if self.w.comm is not None else (
             self.solo_on and not ended and not self.filling and len(self.streams) == 1
             and len(live) == 1 and live[0].draft and live[0].constraint is None and live[0].splice is None
-            and live[0].st.image_positions is None)
+            and live[0].st.image_positions is None and self._solo_ready(live[0]))
         if use_solo:
             s = live[0]
             if self.w.comm is None:

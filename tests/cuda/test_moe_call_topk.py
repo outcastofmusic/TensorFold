@@ -113,6 +113,7 @@ def test_a_gate_mass_keeps_the_fewest_picks_and_zeroes_the_rest(rows, prefill, m
     ex = _layer()
     router = (torch.randn(E + 1, D, device=DEV) * 0.4).to(torch.bfloat16)
     x = (torch.randn(rows, D, device=DEV) * 0.5).to(torch.bfloat16)
+    x[0] *= 0.02          # near-flat logits: row 0's top pick holds about 1/E of the mass, so every mass keeps several
     full = _buffers(rows, 16, prefill, moe_prefill)
     nvfp4_moe.moe(x, None, router, ex, full, _cfg(16), prompt_pass=prefill)
     p16, w16, y16 = _out(full, rows)

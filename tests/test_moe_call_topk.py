@@ -247,3 +247,20 @@ def test_planning_ranks_leave_the_graphs_alone():
     owner.planning = True
     owner._state_changed(a)
     assert owner.solo.graphs is first
+
+
+def test_a_lone_stream_takes_the_graphs_only_where_they_are_recorded():
+    owner, a, b, first, _ = _slot_owner()
+    c = SimpleNamespace(name="c")
+    on = lambda st: owner._solo_ready(SimpleNamespace(st=st))
+    owner.kept, owner.free = [], []
+    assert on(a) and on(b)                             # the graph slot itself; a slot it can copy into the graph slot
+    owner.kept = [([1, 2], a, None, None)]             # the graph slot holds a kept prompt state
+    assert on(a) and not on(b)                         # no spare: b would re-point to an empty set
+    owner.free = [c]
+    assert on(b)                                       # a spare takes the kept state
+    owner.free = []
+    owner._repoint(b)
+    owner.solo.graphs.main[(1, 0, 8192)] = "g"
+    owner._repoint(a)                                  # b's set parked
+    assert on(b)
