@@ -103,7 +103,9 @@ class Checkpoint:
 
 
 class ShardRows:
-    """``nn.Embedding``'s face over the n-gram table's shards (FP8 with one scale, or BF16), read row by row."""
+    """``nn.Embedding``'s face over the n-gram table's shards (FP8 with one scale, BF16, or NVFP4: packed pairs with
+    each shard's e4m3 scale per 16 values and the table's one ``weight_scale_2``, as local-inference-lab's QAD
+    checkpoint stores them), read row by row."""
 
     def __init__(self, ck: Checkpoint, base: str, dtype=None) -> None:
         import torch
@@ -112,7 +114,8 @@ class ShardRows:
         self.shards = sorted((n for n in ck.where if n.startswith(base + ".shard_") and n.endswith(".weight")),
                              key=lambda n: int(n[len(base) + 7:-len(".weight")]))
         self.per = ck.raw(self.shards[0]).shape[0]
-        scale = base + ".weight_scale"
+        self.nvfp4 = ck.raw(self.shards[0]).dtype == torch.uint8
+        scale = base + (".weight_scale_2" if self.nvfp4 else ".weight_scale")
         self.scale = float(ck.raw(scale).float().reshape(-1)[0]) if ck.has(scale) else 1.0
         self.weight = torch.empty(0)                                   # transformers reads its device
 
@@ -122,7 +125,16 @@ class ShardRows:
         flat = ids.reshape(-1).tolist()
         rows = {}
         for i in set(flat):
-            t = self.ck.raw(self.shards[i // self.per])[i % self.per]
+            shard, row = self.shards[i // self.per], i % self.per
+            t = self.ck.raw(shard)[row]
+            if self.nvfp4:
+                from tensorfold.cuda.nvfp4.format import dequant
+
+                s = self.ck.raw(shard.removesuffix(".weight") + ".weight_scale")[row]
+                t = torch.from_numpy(dequant("nvfp4", t.view(1, -1).numpy(), s.view(torch.uint8).view(1, -1).numpy(),
+                                             self.scale)).view(-1)
+                rows[i] = t.to(self.dtype)
+                continue
             rows[i] = (t.float() * self.scale).to(self.dtype)
         return torch.stack([rows[i] for i in flat]).view(*ids.shape, -1)
 
