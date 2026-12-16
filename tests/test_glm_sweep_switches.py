@@ -16,7 +16,7 @@ pytestmark = pytest.mark.torch
 
 from tensorfold.families.glm5_next.cuda import decode, engine, forward, kda, packed, prefill, sparse
 
-SWITCHES = [("TF_GLM_SHARED_STREAM", forward.shared_stream, False), ("TF_GLM_KDA_WIDE", kda.decode_wide, False),
+SWITCHES = [("TF_GLM_SHARED_STREAM", forward.shared_stream, True), ("TF_GLM_KDA_WIDE", kda.decode_wide, False),
             ("TF_GLM_EARLY_LAUNCH", engine.early_launch, False)]
 
 
@@ -35,10 +35,10 @@ def test_each_switch_has_its_default_and_a_typo_raises(monkeypatch, env, read, d
 def test_the_engine_reads_every_switch_into_the_weights_meta(monkeypatch):
     for env, _, _ in SWITCHES:
         monkeypatch.delenv(env, raising=False)
-    assert engine.kernel_switches() == {"shared_stream": False, "kda_wide": False, "early_launch": False}
+    assert engine.kernel_switches() == {"shared_stream": True, "kda_wide": False, "early_launch": False}
     for env, _, default in SWITCHES:
         monkeypatch.setenv(env, "0" if default else "1")
-    assert engine.kernel_switches() == {"shared_stream": True, "kda_wide": True, "early_launch": True}
+    assert engine.kernel_switches() == {"shared_stream": False, "kda_wide": True, "early_launch": True}
 
 
 @pytest.mark.parametrize("env", [env for env, _, _ in SWITCHES])

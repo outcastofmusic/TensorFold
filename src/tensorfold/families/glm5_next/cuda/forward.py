@@ -26,11 +26,13 @@ SHARED_STREAM_ENV = "TF_GLM_SHARED_STREAM"
 
 
 def shared_stream() -> bool:
-    """TF_GLM_SHARED_STREAM (unset: off): a packed MoE layer's shared expert runs on a second stream beside the routed
-    experts, joined before the combine. Same kernels on the same buffers, so the same bytes. The engine reads it once
-    at startup into ``Weights.meta``; a value outside env_flags' set raises."""
+    """TF_GLM_SHARED_STREAM (unset: on since 16 Dec; 0 off): a packed MoE layer's shared expert runs on a second stream
+    beside the routed experts, joined before the combine. Same kernels on the same buffers, so the same bytes: replies
+    3/3 equal, serial decode 1.032-1.034x and drafted 1.009-1.018x against a 0.991-0.993x repeat of the reference
+    (tf-runs/opt-1216 window A). The engine reads it once at startup into ``Weights.meta``; a value outside env_flags'
+    set raises."""
 
-    return flag(SHARED_STREAM_ENV, False)
+    return flag(SHARED_STREAM_ENV, True)
 
 # Expert skipping (changes replies; a measurement tool). TF_GLM_SKIP_SHARE=0.05: a routed pick under 5% of its row's routed
 # weight is not read. TF_GLM_SKIP_LAYERS=A:B: only layers A <= index < B. TF_GLM_SKIP_RENORM=0: the kept picks keep their weights.
@@ -174,7 +176,7 @@ class Buffers:
                 self.exl3 = generic_exl3.Scratch(ex, min(rows, packed.MOE_WINDOW), slots, device=dev) if ex is not None else None
                 # zeros: a skipped pick's slot (TF_GLM_SKIP_*) keeps a finite value, which its weight 0 cancels
                 self.ey = torch.zeros((rows, slots, D), dtype=f32, device=dev)
-                # TF_GLM_SHARED_STREAM (absent: off): the shared expert's stream beside the routed experts. Decode
+                # TF_GLM_SHARED_STREAM (absent: on): the shared expert's stream beside the routed experts. Decode
                 # windows only: a prompt chunk's projections grow the prompt GEMM's workspace, and a block allocated on
                 # the second stream and freed on the first could be handed out again while still read
                 if w.meta.get("shared_stream", False) and not prefill and torch.device(dev).type == "cuda":

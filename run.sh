@@ -32,7 +32,7 @@
 # Qwen:  CONTEXT=262144  PARALLEL=8 (FP4-Local: 4)  KEPT=4 a stream (TENSORFOLD_KEPT_STATES)  KV=int8  THINK_BUDGET=8000 (0: none)  GUARD=1 (0: no guard; GUARD_MODEL a KnowLine or Clef folder, served under its folder's name, GUARD_NAME another)  GUARD_THRESHOLD=0.6 (Clef: 0.8)  VISION=1 (0: text only)  GRID=4096 (TENSORFOLD_GRID_ANCHORS; 0: off)
 #        DFLASH2=1 on Flash Next EXL3, 0 elsewhere (a DFlash2 drafter for a stream drafting alone: QWEN_DRAFTER, incoai's by
 #        default, DFLASH2_DEPTH=7, DFLASH2_TAPS=mean; Qwen4: QWEN4_DRAFTER, RadixArk's, DFLASH2_DEPTH=0 (its block's 7), DFLASH2_TAPS=mix)
-# GLM:   CONTEXT=98304   THINK_BUDGET=8000 (0: none)   ANSWER_BUDGET=24576 (thinking off, no max_tokens asked; 0: none)   DRAFTER=cfontes (modal: the MIT one; none: no draft model, then CONTEXT=131072 fits)   COPIES=1 (0: no copy drafts in DFlash2 rounds)
+# GLM:   CONTEXT=262144   THINK_BUDGET=8000 (0: none)   ANSWER_BUDGET=24576 (thinking off, no max_tokens asked; 0: none)   DRAFTER=cfontes (modal: the MIT one; none: no draft model)   COPIES=1 (0: no copy drafts in DFlash2 rounds)
 #        TIMING=0 (1: time the draft steps at start, which the `auto:...` draft chooser needs)
 #        GLM_NAME=glm-5.3-flash: the served name. RigMark Quality reads that name as an alias of nvidia/GLM-5.3-Flash-NVFP4
 #        and marks each reply that names it a model mismatch, so a SparkModelBench run sets another (glm-5.3-flash-tf).
@@ -331,8 +331,11 @@ qwen_fp4() {
 # vs 61.8, code 101.3 vs 98.2, json 107.7 vs 108.0 tok/s, replies as dev's (tf-runs/integration-1214/c1fix).
 # TF_ENV="TENSORFOLD_LONE_GRAPHS=0" restores the shared rounds. TENSORFOLD_MTP_MOE_TOPK=8 stays opt-in: no gain on this
 # build (code 97.3 vs 98.2, c1split)
+# The HC down projection on one pipelined K loop and block FP8's 128x128 prompt tiles: cold prefill 3,518 vs 3,413 tok/s
+# at 8K, 3,426 vs 3,339 at 32K, 3,166 vs 3,089 at 128K, 2,907 vs 2,842 at 258K, greedy replies 16/16 equal, decode
+# unchanged (tf-runs/opt-1216 window A, 16 Dec). TF_ENV="TENSORFOLD_HC_DOWN_PIPE=0 TENSORFOLD_QMMF_TILE=0" restores both
 qwen4_35b() {
-    TF_ENV="TENSORFOLD_MOE_TOPK=${TOPK:-16} TENSORFOLD_MOE_TOPK_SCALE=${TOPK_SCALE:-token_alpha} TENSORFOLD_PIECE_SCHEDULE=4096 TENSORFOLD_LONE_GRAPHS=1 ${TF_ENV:-}" \
+    TF_ENV="TENSORFOLD_MOE_TOPK=${TOPK:-16} TENSORFOLD_MOE_TOPK_SCALE=${TOPK_SCALE:-token_alpha} TENSORFOLD_PIECE_SCHEDULE=4096 TENSORFOLD_LONE_GRAPHS=1 TENSORFOLD_HC_DOWN_PIPE=1 TENSORFOLD_QMMF_TILE=2,2 ${TF_ENV:-}" \
     QWEN_MODEL="${QWEN4_MODEL:-$MODELS/Qwen4-35B-A3B-NVFP4-radixark-c1}" VISION=0 KV="${KV:-bf16}" \
         QWEN_DRAFTER="${QWEN4_DRAFTER:-$MODELS/Qwen4-35B-A3B-Dflash2-radixark}" DFLASH2_DEPTH="${DFLASH2_DEPTH-0}" \
         DFLASH2_TAPS="${DFLASH2_TAPS-mix}" qwen qwen4-35b-a3b
@@ -464,12 +467,14 @@ super() {
 glm() {
     # The hybrid (Sushi's routed experts on Mosaic 12L's dense part) over Mosaic 12L: TrueScore 93.6 against 86.5,
     # paired difference +2.7 [-1.1, +7.3] over 76 scenarios, decode 5-7% slower (2026-10-13)
-    local model="${GLM_MODEL:-$MODELS/glm53-flash-sushi-experts-mosaic-dense}" drafter=() context=98304
+    # 262,144 tokens since 16 Dec: a 248,532-token prompt filled at 545 tok/s with 12.7 GiB available at least, and a
+    # 195,496-token one decoded json at 55.6 tok/s after (tf-runs/opt-1216 window A; was 98,304)
+    local model="${GLM_MODEL:-$MODELS/glm53-flash-sushi-experts-mosaic-dense}" drafter=() context=262144
     [ -e "$model/config.json" ] || die "no checkpoint at $model (run ./prepare.sh glm-5.3-flash, or GLM_MODEL=$MODELS/glm53-flash-mosaic-12l)"
     case "${DRAFTER:-cfontes}" in
         cfontes) drafter=(--drafter "$MODELS/GLM-5.3-Flash-DFlash2-TR3-v3") ;;
         modal)   drafter=(--drafter "$MODELS/GLM-5.3-Flash-DFlash") ;;
-        none)    context=131072 ;;
+        none)    ;;
         *)       drafter=(--drafter "$DRAFTER") ;;
     esac
     [ ${#drafter[@]} = 0 ] || [ -e "${drafter[1]}/config.json" ] || die "no draft model at ${drafter[1]} (./prepare.sh glm-5.3-flash, or DRAFTER=none)"
