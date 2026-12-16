@@ -104,7 +104,7 @@ def _readout_b16(hc: HC, b: Buffers, h: torch.Tensor, R: int, eps: float, stream
     got = bf16.matmul(b.normed[:R], hc.down.b, out=torch.empty((R, hc.down.n), dtype=torch.float32,
                                                                device=h.device), f32=True, inner_k=fuse)
     glue.hc_act(got, b.act[:R], b.xs_act[:R], inject, streams, low)
-    if fuse:
+    if fuse and hc_b16.fits(hc.up.b):
         hc_b16.up_mix(b.act[:R], hc.up.b, b.normed[:R], b.mixed[:R], streams)
         return
     _mm(b.act[:R], hc.up, b.xs_act[:R], b.up[:R], b)

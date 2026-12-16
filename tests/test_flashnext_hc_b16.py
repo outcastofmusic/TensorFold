@@ -20,9 +20,12 @@ from tensorfold.families.qwen4_exp.cuda import bf16, forward, hc_b16  # noqa: E4
 ROWS = 2048
 
 
-def _hc():
-    return SimpleNamespace(down=SimpleNamespace(kernel="b16", n=324, b="down"),
-                           up=SimpleNamespace(kernel="b16", n=10240, b="up"), scale="scale", inject=True)
+def _hc(up_n: int = 10240, low: int = 320):
+    """FP4-Local's HC by default (4 x 2,560 by low rank 320: K in one slice)."""
+
+    return SimpleNamespace(down=SimpleNamespace(kernel="b16", n=low + 4, b="down"),
+                           up=SimpleNamespace(kernel="b16", n=up_n, b=bf16.B16(None, up_n, low)), scale="scale",
+                           inject=True)
 
 
 def _buffers(prefill: bool):
@@ -67,6 +70,14 @@ OLD = ["hc_writeback", "hc_normed", "down inner_k=False", "hc_act", "up", "hc_mi
 def test_a_prompt_chunk_takes_the_three_fusions(launches, rows):
     _block(_hc(), _buffers(True), rows)
     assert launches.calls == ["write_norm", "down inner_k=True", "hc_act", "up_mix"]
+
+
+@pytest.mark.parametrize("up_n, low, fused", [(8192, 256, True),     # C1: K in 2 slices of 2 blocks
+                                              (8192, 128, False)])   # 2 slices of 1 block: the dot folds the add
+def test_the_up_mix_fusion_runs_where_it_sums_the_slices_as_the_old_kernels(launches, up_n, low, fused):
+    _block(_hc(up_n, low), _buffers(True), ROWS)
+    tail = ["up_mix"] if fused else ["up", "hc_mix"]
+    assert launches.calls == ["write_norm", "down inner_k=True", "hc_act"] + tail
 
 
 def test_without_the_checked_write_norm_the_other_two_fusions_stay(launches):

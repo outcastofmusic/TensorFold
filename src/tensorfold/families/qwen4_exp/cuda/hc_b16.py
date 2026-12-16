@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import torch
 
+from .bf16 import BK, INNER_K_BLOCKS, split_k
+
 HAS_TRITON = True
 try:
     import triton
@@ -26,9 +28,10 @@ except ModuleNotFoundError:
 if HAS_TRITON:
     @triton.jit
     def _hc_up_mix(ACT, W, NORMED, MIXED, M, D: tl.constexpr, S: tl.constexpr, K: tl.constexpr,
-                   BM: tl.constexpr, BD: tl.constexpr, BK: tl.constexpr):
-        """Each stream's up = bf16(act @ W[s D + d].T) as ``bf16._b16mm`` computes it at one K slice (BK steps in
-        order from a zero accumulator, one bf16 rounding), then ``glue._hc_mix``'s expression in stream order:
+                   BM: tl.constexpr, BD: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr):
+        """Each stream's up = bf16(act @ W[s D + d].T) as ``bf16.matmul`` computes it at SK K slices (each slice's
+        BK steps in order from a zero accumulator, as ``bf16._b16mm``; the slice totals added in slice order, as
+        ``bf16._reduce``; one bf16 rounding), then ``glue._hc_mix``'s expression in stream order:
         mixed = bf16((sum_s bf16(bsig(up_s) * normed_s)) / S). The up rows are never stored, and the 32-group sums
         of mixed are not made: no reader of a layer's bf16 read-out takes them (``forward.hc_block``)."""
 
@@ -36,19 +39,38 @@ if HAS_TRITON:
         rd = tl.program_id(1) * BD + tl.arange(0, BD)
         rk = tl.arange(0, BK)
         m_ok = rm < M
+        NB: tl.constexpr = K // SK // BK
         total = tl.zeros((BM, BD), dtype=tl.float32)
         for s in tl.static_range(S):
             acc = tl.zeros((BM, BD), dtype=tl.float32)
-            for i in range(K // BK):
+            for i in range(NB):                   # slice 0
                 x = tl.load(ACT + rm[:, None] * K + (i * BK + rk)[None, :], mask=m_ok[:, None], other=0.0)
                 w = tl.load(W + (s * D + rd)[:, None] * K + (i * BK + rk)[None, :])
                 acc = tl.dot(x, tl.trans(w), acc)
-            u = acc.to(tl.bfloat16).to(tl.float32)
+            up = acc
+            for j in tl.static_range(1, SK):
+                acc = tl.zeros((BM, BD), dtype=tl.float32)
+                for i in range(NB):
+                    k0 = (j * NB + i) * BK
+                    x = tl.load(ACT + rm[:, None] * K + (k0 + rk)[None, :], mask=m_ok[:, None], other=0.0)
+                    w = tl.load(W + (s * D + rd)[:, None] * K + (k0 + rk)[None, :])
+                    acc = tl.dot(x, tl.trans(w), acc)
+                up = up + acc
+            u = up.to(tl.bfloat16).to(tl.float32)
             n = tl.load(NORMED + rm[:, None] * (S * D) + s * D + rd[None, :], mask=m_ok[:, None],
                         other=0.0).to(tl.float32)
             total += (_bsig(u) * n).to(tl.bfloat16).to(tl.float32)
         m = (total / S).to(tl.bfloat16)
         tl.store(MIXED + rm[:, None] * D + rd[None, :], m, mask=m_ok[:, None])
+
+
+def fits(up, bk: int = BK) -> bool:
+    """Whether ``up_mix`` writes the old kernels' bytes for the up matrix ``up``: at one K slice, or at
+    ``bf16.split_k``'s slices of at least ``bf16.INNER_K_BLOCKS`` blocks each. At one block a slice Triton folds a
+    slice's add into the tensor-core dot (``bf16.inner_k_fits``), so those shapes keep the separate kernels."""
+
+    sk = split_k(up.n, up.k, bk=bk)
+    return up.k % bk == 0 and (sk == 1 or up.k // sk // bk >= INNER_K_BLOCKS)
 
 
 def up_mix(act: torch.Tensor, up, normed: torch.Tensor, mixed: torch.Tensor, streams: int, *,
@@ -68,5 +90,8 @@ def up_mix(act: torch.Tensor, up, normed: torch.Tensor, mixed: torch.Tensor, str
     if normed.shape != (rows, up.n) or mixed.shape != (rows, d):
         raise ValueError(f"HC up-mix: normed {tuple(normed.shape)} or mixed {tuple(mixed.shape)} is not "
                          f"({rows}, {up.n}) and ({rows}, {d})")
+    if not fits(up, bk):
+        raise ValueError(f"HC up-mix: [{up.n}, {up.k}] splits K at one block a slice; matmul and hc_mix keep it")
     _hc_up_mix[(triton.cdiv(rows, bm), d // bd)](act, up.weight, normed, mixed, rows, D=d, S=streams, K=k, BM=bm,
-                                                 BD=bd, BK=bk, num_warps=num_warps, num_stages=num_stages)
+                                                 BD=bd, BK=bk, SK=split_k(up.n, k, bk=bk), num_warps=num_warps,
+                                                 num_stages=num_stages)

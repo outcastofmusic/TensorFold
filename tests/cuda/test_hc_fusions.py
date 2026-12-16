@@ -74,7 +74,15 @@ def test_the_down_projection_keeps_the_old_bytes_at_one_block_a_slice_and_fuses_
     assert _same(old, new), (n, k, sk, rows, f32)
 
 
-@pytest.mark.parametrize("d, low, rows", [(D, LOW, r) for r in ROWS] + [(TINY_D, TINY_LOW, r) for r in (188, 512)])
+# Qwen4-35B C1 (hidden 2048, low rank 256): its up projection [8,192, 256] splits K in 2 slices of 2 blocks, which
+# the old kernels sum as two fp32 partials. The fusion summed all 4 blocks in one accumulator, and a warm request's
+# 1-row pass (the old kernels) left 1 of 2,048 values of layer 10's read-out 1 ulp off its cold 42-row pass
+# (tf-runs/solo-resume/bisect, 16 Dec).
+C1_D, C1_LOW = 2048, 256
+
+
+@pytest.mark.parametrize("d, low, rows", [(D, LOW, r) for r in ROWS] + [(TINY_D, TINY_LOW, r) for r in (188, 512)]
+                         + [(C1_D, C1_LOW, r) for r in (17, 42, 129, 2048)])
 @pytest.mark.parametrize("bm", [64, 128])
 def test_the_up_projection_and_the_mix_in_one_kernel_write_the_old_bytes(d, low, rows, bm):
     g = torch.Generator(device=DEV).manual_seed(rows * 11 + bm + d)
@@ -225,3 +233,9 @@ def test_fp4_locals_drafted_reply_equals_serial():
     prompt = torch.randint(10, 150_000, (4500,), generator=torch.Generator().manual_seed(8)).tolist()
     _, _, serial, drafted, rounds, _ = _reply(w, prompt, 2048, 8192)         # chunks of 2,048, 2,048 and 404 rows
     assert drafted == serial and rounds > 0
+
+
+def test_the_up_mix_fusion_takes_shapes_whose_slices_it_can_sum_as_the_old_kernels_do():
+    assert bf16.split_k(S * C1_D, C1_LOW) == 2 and hc_b16.fits(bf16.B16(None, S * C1_D, C1_LOW))
+    assert bf16.split_k(S * D, LOW) == 1 and hc_b16.fits(bf16.B16(None, S * D, LOW))
+    assert not hc_b16.fits(bf16.B16(None, S * C1_D, 128))       # 2 slices of one block: the dot would fold the add
