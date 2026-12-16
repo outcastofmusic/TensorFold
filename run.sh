@@ -138,9 +138,13 @@ serve() {  # container name, docker flags..., --, tensorfold serve arguments
     while [ "$1" != "--" ]; do flags+=("$1"); shift; done
     shift
     for e in ${TF_ENV:-}; do flags+=(-e "$e"); done          # TF_ENV="K=V ...": settings for an A/B, every target
+    # NSYS=<folder>: the server runs under an nsys session "tf" with that folder at /out; trace a span with
+    # docker exec <name> nsys start --session=tf -o /out/<file>, then nsys stop --session=tf
+    local wrap=()
+    [ -n "${NSYS:-}" ] && { flags+=(-v "$NSYS:/out"); wrap=(nsys launch -t cuda-sw --session-new=tf); }
     docker run -d --init --name "$name" --gpus all --ipc=host --network host \
         -v "$MODELS:$MODELS:ro" -v tensorfold-ext:/ext -e TORCH_EXTENSIONS_DIR="/ext/${IMAGE##*:}" -e TRITON_CACHE_DIR=/ext/triton -e HF_HUB_OFFLINE=1 "${flags[@]}" "$IMAGE" \
-        tensorfold serve "$@" --no-update-check >/dev/null
+        "${wrap[@]}" tensorfold serve "$@" --no-update-check >/dev/null
 }
 
 serve_native() {  # container name, docker flags..., --, tensorfold-native serve arguments
