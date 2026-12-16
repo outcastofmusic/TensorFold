@@ -137,6 +137,7 @@ serve() {  # container name, docker flags..., --, tensorfold serve arguments
     local flags=()
     while [ "$1" != "--" ]; do flags+=("$1"); shift; done
     shift
+    for e in ${TF_ENV:-}; do flags+=(-e "$e"); done          # TF_ENV="K=V ...": settings for an A/B, every target
     docker run -d --init --name "$name" --gpus all --ipc=host --network host \
         -v "$MODELS:$MODELS:ro" -v tensorfold-ext:/ext -e TORCH_EXTENSIONS_DIR="/ext/${IMAGE##*:}" -e TRITON_CACHE_DIR=/ext/triton -e HF_HUB_OFFLINE=1 "${flags[@]}" "$IMAGE" \
         tensorfold serve "$@" --no-update-check >/dev/null
@@ -288,7 +289,6 @@ qwen() {  # [served name] [clef_first: 1 starts the decision model before Qwen]
         extra="--drafter $drafter $extra"
         flags+=(-e "TENSORFOLD_DFLASH2_DEPTH=${DFLASH2_DEPTH-$depth}" -e "TENSORFOLD_DFLASH2_TAPS=${DFLASH2_TAPS-mean}")
     fi
-    for e in ${TF_ENV:-}; do flags+=(-e "$e"); done          # TF_ENV="K=V ...": settings for an A/B
     [ "${STATES:-1}" = 0 ] || flags+=(-v tensorfold-states:/states -e TENSORFOLD_QWEN_STATES=/states/qwen -e "TENSORFOLD_QWEN_STATES_GIB=${STATES_GIB:-64}" -e "TENSORFOLD_QWEN_STATES_TTL_H=${STATES_TTL_H:-72}" -e "TENSORFOLD_QWEN_STATES_ALL=${STATES_ALL:-0}")
     # 8 streams: eight 6-turn agent sessions put out 51.6 tok/s against 31.6 at 4, and one session the same (tf-runs/
     # agents-1026, EXL3, 2026-10-26)
