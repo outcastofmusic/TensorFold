@@ -81,7 +81,7 @@ class Checkpoint:
         return name in self.where
 
     def weight(self, base: str):
-        """``base``.weight as float32 (an NVFP4 triple, block FP8 by its scale's shape, or plain)."""
+        """``base``.weight as float32 (an NVFP4 triple, block FP8 by its scale's shape, MXFP8, or plain)."""
 
         import torch
 
@@ -98,7 +98,10 @@ class Checkpoint:
             full = s.repeat_interleave(rows, 0)[:n].repeat_interleave(k // s.shape[1], 1)
             return w.float() * full
         if w.dtype == torch.float8_e4m3fn and self.has(base + ".weight_scale"):
-            return w.float() * self.raw(base + ".weight_scale").float().reshape(-1)[0]
+            s = self.raw(base + ".weight_scale")
+            if s.dtype == torch.uint8:                                 # MXFP8: an e8m0 exponent per 32 inputs
+                return torch.from_numpy(dequant("mxfp8", w.view(torch.uint8).numpy(), s.numpy()))
+            return w.float() * s.float().reshape(-1)[0]
         return w.float()
 
 
