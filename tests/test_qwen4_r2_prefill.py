@@ -21,17 +21,15 @@ from tensorfold.families.qwen4_exp.cuda import bf16  # noqa: E402
 
 @pytest.mark.parametrize("value, want", [
     ("", None), ("0", None), (" 0 ", None),
-    ("1", bf16.Pipe()),
-    ("128x64x8x3", bf16.Pipe(128, 64, 8, 3, False)),
+    ("1", bf16.Pipe(64, 64, 4, 4, True)),
     ("64x128x4x4:flat", bf16.Pipe(64, 128, 4, 4, True)),
-    ("128x32x4x2:unroll", bf16.Pipe(128, 32, 4, 2, False)),
 ])
 def test_the_hc_down_flag_reads_off_on_or_a_tile(value, want):
     assert bf16.pipe_from(value) == want
 
 
-@pytest.mark.parametrize("value", ["2", "on", "128x64x8", "128x64x8x3:fast", "96x64x4x3", "128x64x16x3",
-                                   "128x48x4x3", "128x64x4x6"])
+@pytest.mark.parametrize("value", ["2", "on", "128x64x8", "128x64x8x3:fast", "128x64x8x3", "128x32x4x2:unroll", "96x64x4x3:flat", "128x64x16x3:flat",
+                                   "128x48x4x3:flat", "128x64x4x6:flat"])
 def test_the_hc_down_flag_refuses_anything_else(value):
     with pytest.raises(ValueError, match="TENSORFOLD_HC_DOWN_PIPE"):
         bf16.pipe_from(value)
@@ -62,8 +60,8 @@ def _down(rows, n=260, k=8192, pipe=None, inner_k=True, sk=None):
 
 
 @pytest.mark.parametrize("rows, pipe, programs", [
-    (4096, bf16.Pipe(), 32 * 5), (16384, bf16.Pipe(), 128 * 5), (129, bf16.Pipe(), 2 * 5),
-    (16384, bf16.Pipe(64, 128, 4, 3), 256 * 3), (4096, bf16.Pipe(128, 256, 8, 3, True), 32 * 2)])
+    (4096, bf16.Pipe(), 64 * 5), (16384, bf16.Pipe(), 256 * 5), (129, bf16.Pipe(), 3 * 5),
+    (16384, bf16.Pipe(64, 128, 4, 3, True), 256 * 3), (4096, bf16.Pipe(128, 256, 8, 3, True), 32 * 2)])
 def test_qwen4s_hc_down_runs_one_program_per_row_block_and_column_tile(kernels, rows, pipe, programs):
     """Qwen4's [260, 8192] down projection (hc_lowrank 256 + 4 streams, 4 x 2,048): SK 32 at 4 blocks a slice."""
 

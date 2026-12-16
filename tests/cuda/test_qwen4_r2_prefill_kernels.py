@@ -22,11 +22,12 @@ from tensorfold.cuda.nvfp4.linear import Fp8BlockLinear  # noqa: E402
 from tensorfold.families.qwen4_exp.cuda import bf16  # noqa: E402
 
 DEV = "cuda"
-# the launches tools/bench_r2_prefill.py times: each must keep the bytes
-PIPES = [bf16.Pipe(bm, bn, warps, stages, flat)
+# the flat launches tools/bench_r2_prefill.py times: each must keep the bytes. The unrolled ones (flat=False) put a
+# whole slice's NB blocks in every pipeline stage, 196,608-294,912 bytes of shared memory on Qwen4's down projection
+# (NB 4), and GB10 allows 101,376, so Triton refuses them (G3, 13 Dec); ``pipe_from`` refuses them too.
+PIPES = [bf16.Pipe(bm, bn, warps, stages, True)
          for bm, bn, warps, stages in ((128, 64, 4, 3), (128, 64, 8, 3), (128, 64, 4, 4), (64, 64, 4, 4),
-                                       (128, 128, 8, 3), (64, 128, 4, 3), (128, 32, 4, 4), (128, 256, 8, 2))
-         for flat in (False, True)]
+                                       (128, 128, 8, 3), (64, 128, 4, 3), (128, 32, 4, 4), (128, 256, 8, 2))]
 
 
 def _same(a: torch.Tensor, b: torch.Tensor) -> bool:

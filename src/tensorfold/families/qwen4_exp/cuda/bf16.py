@@ -177,16 +177,17 @@ PIPE_ENV = "TENSORFOLD_HC_DOWN_PIPE"
 class Pipe:
     """``_b16mm_pipe``'s launch: none of these change a byte (each output keeps its dot chain and slice adds)."""
 
-    bm: int = 128
+    bm: int = 64              # G3's bench pick on Qwen4's [260, 8192], 3.56x the split launches a prompt chunk
     block_n: int = 64
     num_warps: int = 4
-    num_stages: int = 3
-    flat: bool = False
+    num_stages: int = 4
+    flat: bool = True
 
 
 def pipe_from(value: str) -> Pipe | None:
-    """TENSORFOLD_HC_DOWN_PIPE: unset, empty or 0 off; 1 on with ``Pipe()``; or ``BMxBNxWARPSxSTAGES[:flat]`` (the
-    window's bench picks one, e.g. ``128x64x8x3``). Anything else stops the start."""
+    """TENSORFOLD_HC_DOWN_PIPE: unset, empty or 0 off; 1 on with ``Pipe()``; or ``BMxBNxWARPSxSTAGES:flat`` (the
+    window's bench picks one, e.g. ``64x64x4x4:flat``). Anything else stops the start, the unrolled launches included:
+    each pipeline stage holds a whole slice's blocks, past GB10's 101,376 bytes of shared memory on Qwen4's shapes."""
 
     value = value.strip()
     if value in ("", "0"):
@@ -195,12 +196,12 @@ def pipe_from(value: str) -> Pipe | None:
         return Pipe()
     tile, _, mode = value.partition(":")
     parts = tile.split("x")
-    if len(parts) != 4 or not all(p.isdecimal() for p in parts) or mode not in ("", "flat", "unroll"):
-        raise ValueError(f"{PIPE_ENV}: 0, 1 or BMxBNxWARPSxSTAGES[:flat|:unroll], not {value!r}")
+    if len(parts) != 4 or not all(p.isdecimal() for p in parts) or mode != "flat":
+        raise ValueError(f"{PIPE_ENV}: 0, 1 or BMxBNxWARPSxSTAGES:flat, not {value!r}")
     bm, bn, warps, stages = (int(p) for p in parts)
     if bm not in (64, 128) or bn not in (32, 64, 128, 256) or warps not in (4, 8) or not 2 <= stages <= 5:
         raise ValueError(f"{PIPE_ENV}: BM 64 or 128, BN 32-256, 4 or 8 warps, 2-5 stages, not {value!r}")
-    return Pipe(bm, bn, warps, stages, mode == "flat")
+    return Pipe(bm, bn, warps, stages, True)
 
 
 PIPE = pipe_from(__import__("os").environ.get(PIPE_ENV, ""))    # read once at import, like qsa.FUSED_FROM

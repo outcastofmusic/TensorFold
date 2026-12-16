@@ -22,10 +22,9 @@ from tensorfold.cuda.nvfp4 import linear
 from tensorfold.cuda.nvfp4.linear import Fp8BlockLinear
 from tensorfold.families.qwen4_exp.cuda import bf16
 
-PIPES = [bf16.Pipe(bm, bn, warps, stages, flat)
+PIPES = [bf16.Pipe(bm, bn, warps, stages, True)       # flat only: see bf16.pipe_from
          for bm, bn, warps, stages in ((128, 64, 4, 3), (128, 64, 8, 3), (128, 64, 4, 4), (64, 64, 4, 4),
-                                       (128, 128, 8, 3), (64, 128, 4, 3), (128, 32, 4, 4), (128, 256, 8, 2))
-         for flat in (False, True)]
+                                       (128, 128, 8, 3), (64, 128, 4, 3), (128, 32, 4, 4), (128, 256, 8, 2))]
 HC = [(260, 8192, 30), (256, 8192, 10)]          # (n, k, calls a chunk); the split between the two is a guess
 DENSE = [(12288, 2048, 30), (9856, 2048, 10), (2048, 4096, 40), (1024, 2048, 40), (2048, 512, 40)]
 
