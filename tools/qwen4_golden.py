@@ -100,7 +100,12 @@ class Checkpoint:
         if w.dtype == torch.float8_e4m3fn and self.has(base + ".weight_scale"):
             s = self.raw(base + ".weight_scale")
             if s.dtype == torch.uint8:                                 # MXFP8: an e8m0 exponent per 32 inputs
-                return torch.from_numpy(dequant("mxfp8", w.view(torch.uint8).numpy(), s.numpy()))
+                # by 8,192 rows: dequant's int32 and float32 temporaries over the whole 248,320-row head passed
+                # the 16 GB container (exit 137)
+                wb, sb, out = w.view(torch.uint8).numpy(), s.numpy(), torch.empty(w.shape)
+                for r in range(0, w.shape[0], 8192):
+                    out[r:r + 8192] = torch.from_numpy(dequant("mxfp8", wb[r:r + 8192], sb[r:r + 8192]))
+                return out
             return w.float() * s.float().reshape(-1)[0]
         return w.float()
 
