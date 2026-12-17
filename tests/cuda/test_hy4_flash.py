@@ -280,8 +280,10 @@ def test_prompt_fp8_gemms_match_the_row_kernels(rows):
             want = torch.einsum("rhn,hdn->rhd", x.double(), f8.dense().double())
             rows_k = torch.cat([K.expand(x[i:i + 1], f8, torch.empty((1, heads, n), dtype=torch.bfloat16,
                                                                      device="cuda")) for i in range(0, rows, 37)])
-        step = got.float()[::37].abs().clamp_min(1e-3) * 2.0 ** -7       # one bf16 step and a little
-        assert bool(((got[::37].float() - rows_k.float()).abs() <= step).all())
+        # one bf16 step of the value, plus fp32 summation noise at the output's scale (values that cancel to near 0)
+        ref = rows_k.float()
+        step = ref.abs() * 2.0 ** -7 + ref.abs().max() * 2.0 ** -12
+        assert bool(((got[::37].float() - ref).abs() <= step).all())
         assert float((got.double() - want).abs().max() / want.abs().max()) < 2e-3
 
 
