@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,7 +64,8 @@ def engine_for(view: Path, reply_ids: list[int]):
     from tensorfold.families.hy4_flash.cuda.app import Hy4Engine
 
     e = Hy4Engine.__new__(Hy4Engine)
-    e.max_len, e.drafts, e.drafter, e.e = 1 << 16, False, None, None
+    e.max_len, e.drafts, e.drafter = 1 << 16, False, None
+    e.w, e.e = SimpleNamespace(layers=()), SimpleNamespace(engram_wait=[0, 0.0])  # read by engram_counters
     e.store, e.marks, e.eos, e.tp, e.rank, e.hide = Store(0, 0), None, (120025,), 1, 0, set()
     e.reply = reply_ids
     return e
@@ -86,7 +88,7 @@ def app(folder, monkeypatch):
     def prefill(e, prompt, sampling, **kw):
         return engine.reply[0]
 
-    def serial_decode(e, pending, count, sampling, *, stop_eos=True, on_tokens=None):
+    def serial_decode(e, pending, count, sampling, *, stop_eos=True, on_tokens=None, **kw):
         for t in engine.reply[1:count]:
             if on_tokens([t]) or (stop_eos and t in engine.eos):
                 break
