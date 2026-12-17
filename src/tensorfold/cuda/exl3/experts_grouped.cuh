@@ -135,6 +135,38 @@ __device__ __forceinline__ void decode_tile(const uint32_t (&w)[Fmt<K2>::LW], co
     b1[1] = cb_pair<CB>(st[6], st[7]);
 }
 
+// decode_tile from a tile in shared memory: each lane reads the words its windows span itself, where decode_tile
+// takes them from the lanes that loaded them (two shuffles a run). The same words, so the same values.
+template <int CB, int K2>
+__device__ __forceinline__ void decode_tile_smem(const uint32_t* tile, const LaneMap<K2>& m, int lane, uint32_t wmask,
+                                                 uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    uint32_t st[8];
+    if constexpr (K2 == 8) {
+        const uint32_t w0 = tile[lane], p = tile[(lane + 31) & 31];
+        const uint32_t s = __funnelshift_r(w0, p, 20);
+        st[0] = (s >> 8) & wmask;
+        st[1] = (s >> 4) & wmask;
+        st[2] = s & wmask;
+        st[3] = (w0 >> 16) & wmask;
+        st[4] = (w0 >> 12) & wmask;
+        st[5] = (w0 >> 8) & wmask;
+        st[6] = (w0 >> 4) & wmask;
+        st[7] = w0 & wmask;
+    } else {
+        constexpr int GV = Fmt<K2>::GV, NG = Fmt<K2>::NG;
+#pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            const uint64_t mm = ((((uint64_t)tile[m.lo[g]]) << 32) | tile[m.hi[g]]) >> m.sh[g];
+#pragma unroll
+            for (int j = 0; j < GV; ++j) st[g * GV + j] = (uint32_t)(mm >> Fmt<K2>::off(g, j)) & wmask;
+        }
+    }
+    b0[0] = cb_pair<CB>(st[0], st[1]);
+    b0[1] = cb_pair<CB>(st[2], st[3]);
+    b1[0] = cb_pair<CB>(st[4], st[5]);
+    b1[1] = cb_pair<CB>(st[6], st[7]);
+}
+
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
@@ -317,16 +349,8 @@ __device__ __forceinline__ void warp_tiles_staged(const uint32_t* __restrict__ T
             if (r < nrt) ldmatrix_a(a[r], sa + r * 256, lane);
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
-            uint32_t w[LW];
-#pragma unroll
-            for (int l = 0; l < LW; ++l) {
-                if constexpr ((TW % 32) == 0)
-                    w[l] = sw[i * TW + l * 32 + lane];
-                else
-                    w[l] = (l * 32 + lane < TW) ? sw[i * TW + l * 32 + lane] : 0u;
-            }
             uint32_t b0[2], b1[2];
-            decode_tile<CB, K2>(w, map, lane, wmask, b0, b1);
+            decode_tile_smem<CB, K2>(sw + i * TW, map, lane, wmask, b0, b1);
 #pragma unroll
             for (int r = 0; r < RT; ++r)
                 if (r < nrt) {
