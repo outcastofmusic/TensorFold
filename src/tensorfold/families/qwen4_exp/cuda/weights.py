@@ -29,6 +29,17 @@ def _plain(name: str, w: torch.Tensor) -> torch.Tensor:
     return w
 
 
+def mxfp8_bf16(w: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+    """MXFP8 rows (e4m3 ``w``, a uint8 e8m0 exponent ``e`` a 32 inputs) as bf16, in row chunks. An e4m3 value times a
+    power of two is a bf16 value, so the rows keep their values exactly."""
+    out = torch.empty(w.shape, dtype=torch.bfloat16, device=w.device)
+    for r in range(0, w.shape[0], 16384):
+        scale = torch.exp2(e[r:r + 16384].float() - 127.0)
+        blk = w[r:r + 16384].float().view(-1, w.shape[1] // 32, 32) * scale[:, :, None]
+        out[r:r + 16384] = blk.view(-1, w.shape[1]).to(torch.bfloat16)
+    return out
+
+
 def fp8_block(scale_inv: torch.Tensor, n: int, k: int) -> tuple[int, int]:
     """An FP8 linear's scale block from its ``weight_scale_inv`` shape: [n, K/64] is a scale a row and 64 inputs
     (our requantized Qwen4 dense layers and head, amax/448 round to nearest), else 128x128 blocks. The two shapes never
@@ -215,10 +226,16 @@ def load(model_dir: str | Path, device: str = "cuda", *, mtp: bool = True, tp: t
                     cscale(name + ".norm_conv.weight"), conv.contiguous(), ngram)
 
     def weight_bf16(name: str, index: torch.Tensor | None = None) -> torch.Tensor:
-        """A linear's weight as bf16 rows: block FP8 (``weight_scale_inv``) dequantized in row chunks, else cast."""
+        """A linear's weight as bf16 rows: block FP8 (``weight_scale_inv``) or MXFP8 (a uint8 e8m0 ``weight_scale``
+        a 32 inputs, local-inference-lab's QAD head) dequantized in row chunks, else cast."""
 
         full = raw(name + ".weight")
         w = full if index is None else full.index_select(0, index)
+        mx = (w.dtype == torch.float8_e4m3fn and rd.has(prefix + name + ".weight_scale")
+              and raw(name + ".weight_scale").dtype == torch.uint8)
+        if mx:
+            e = raw(name + ".weight_scale")
+            return mxfp8_bf16(w, e if index is None else e.index_select(0, index))
         if w.dtype != torch.float8_e4m3fn or not rd.has(prefix + name + ".weight_scale_inv"):
             return _plain(name, w).to(torch.bfloat16)
         from tensorfold.cuda.nvfp4.linear import Fp8BlockLinear
