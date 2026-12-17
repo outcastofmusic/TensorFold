@@ -252,6 +252,41 @@ def test_row_fp8_kv_b_matches_its_dense_values(weights, rows):
         assert float((got.float() - want).abs().max() / want.abs().max()) < 0.01
 
 
+@pytest.mark.parametrize("rows", [33, 100, 2048])
+def test_prompt_fp8_gemms_match_the_row_kernels(rows):
+    """A prompt chunk's absorb and expand on RowF8 kv_b (the fp8-code GEMMs) give the row kernels' fp32 sums to one
+    bf16 step, and sit within bf16 rounding of float64 math on the decoded values."""
+
+    from tensorfold.families.hy4_flash.cuda import kernels as K
+
+    g = torch.Generator("cuda").manual_seed(rows)
+    heads = 64
+    for n, lw, absorb in ((192, 512, True), (256, 512, False)):
+        w = torch.randn(heads, n, lw, device="cuda", generator=g) * 0.05
+        if absorb:
+            sc = w.abs().amax(-1) / 448
+            f8 = K.RowF8((w / sc[..., None]).to(torch.float8_e4m3fn).view(torch.uint8), sc)
+            x = (torch.randn(rows, heads, 256, device="cuda", generator=g) * 2).to(torch.bfloat16)[:, :, :n]
+            out = torch.empty((rows, heads, 576), dtype=torch.bfloat16, device="cuda")[:, :, :lw]
+            got = K.absorb(x, f8, out)
+            want = torch.einsum("rhd,hdn->rhn", x.double(), f8.dense().double())
+            rows_k = torch.cat([K.absorb(x[i:i + 1], f8, torch.empty((1, heads, lw), dtype=torch.bfloat16,
+                                                                     device="cuda")) for i in range(0, rows, 37)])
+        else:
+            sc = w.abs().amax(-1) / 448
+            f8 = K.RowF8((w / sc[..., None]).to(torch.float8_e4m3fn).view(torch.uint8), sc)
+            x = torch.randn(rows, heads, lw, device="cuda", generator=g).to(torch.bfloat16)
+            got = K.expand(x, f8, torch.empty((rows, heads, n), dtype=torch.bfloat16, device="cuda"))
+            want = torch.einsum("rhn,hdn->rhd", x.double(), f8.dense().double())
+            rows_k = torch.cat([K.expand(x[i:i + 1], f8, torch.empty((1, heads, n), dtype=torch.bfloat16,
+                                                                     device="cuda")) for i in range(0, rows, 37)])
+        # one bf16 step of the value, plus fp32 summation noise at the output's scale (values that cancel to near 0)
+        ref = rows_k.float()
+        step = ref.abs() * 2.0 ** -7 + ref.abs().max() * 2.0 ** -12
+        assert bool(((got[::37].float() - ref).abs() <= step).all())
+        assert float((got.double() - want).abs().max() / want.abs().max()) < 2e-3
+
+
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_nvfp4_trunk_drafted_equals_serial(goldens, temperature, tmp_path, monkeypatch):
     """With the trunk in NVFP4 and kv_b in row FP8 (``TF_HY4_TRUNK``), DFly2 rounds with graphs give serial

@@ -249,6 +249,10 @@ class Head4:
 
 # calls of up to this many rows take the per-row kernels, prompt chunks batched matmuls (weights.DECODE_ROWS)
 ROW_KERNEL = int(__import__("os").environ.get("TF_HY4_DECODE_ROWS", "32"))
+# prompt chunks on RowF8 kv_b: the fp8-code GEMMs (_absorb_mm, _expand_mm); TF_HY4_PROMPT_BMM=1 keeps the bmm on
+# widened fp32 weights (TF32 under TORCH_ALLOW_TF32_CUBLAS_OVERRIDE), TF_HY4_PROMPT_BM the GEMMs' row block
+PROMPT_BMM = __import__("os").environ.get("TF_HY4_PROMPT_BMM", "0") == "1"
+PROMPT_BM = int(__import__("os").environ.get("TF_HY4_PROMPT_BM", "64"))
 
 
 @triton.jit
@@ -293,6 +297,49 @@ def _expand(OL, WV, SV, OUT, R, H: tl.constexpr, DV: tl.constexpr, LW: tl.conste
         tl.store(OUT + (r * H + h) * DV + n, y.to(tl.bfloat16))
 
 
+@triton.jit
+def _absorb_mm(Q, WK, SK, QA, R, q_r, q_h, o_r, o_h, D: tl.constexpr, LW: tl.constexpr, BM: tl.constexpr,
+               BN: tl.constexpr, BK: tl.constexpr):
+    """Program (head, row block, latent block) of a prompt chunk on e4m3 key rows: QA[r, h, n] = sum_k (Q[r, h, k]
+    SK[h, k]) WK[h, k, n]. The codes are exact in bf16; each fp32 q * scale goes in as a bf16 pair (high part, then
+    the rest), so a product keeps 16 of its bits where a TF32 bmm on the widened weights keeps 11."""
+
+    h = tl.program_id(0)
+    m = tl.program_id(1) * BM + tl.arange(0, BM)
+    n = tl.program_id(2) * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, D, BK):
+        k = k0 + tl.arange(0, BK)
+        q = tl.load(Q + m[:, None] * q_r + h * q_h + k[None, :], mask=m[:, None] < R, other=0.0).to(tl.float32)
+        a = q * tl.load(SK + h * D + k)[None, :]
+        hi = a.to(tl.bfloat16)
+        lo = (a - hi.to(tl.float32)).to(tl.bfloat16)
+        w = tl.load(WK + (h * D + k[:, None]) * LW + n[None, :])
+        w = w.to(tl.float8e4nv, bitcast=True).to(tl.float32).to(tl.bfloat16)
+        acc = tl.dot(hi, w, acc)
+        acc = tl.dot(lo, w, acc)
+    tl.store(QA + m[:, None] * o_r + h * o_h + n[None, :], acc.to(tl.bfloat16), mask=m[:, None] < R)
+
+
+@triton.jit
+def _expand_mm(OL, WV, SV, OUT, R, H: tl.constexpr, DV: tl.constexpr, LW: tl.constexpr, BM: tl.constexpr,
+               BN: tl.constexpr, BK: tl.constexpr):
+    """Program (head, row block, output block) of a prompt chunk on e4m3 value rows: OUT[r, h, n] = SV[h, n] sum_k
+    OL[r, h, k] WV[h, n, k], bf16 times bf16-exact codes, so every product is exact."""
+
+    h = tl.program_id(0)
+    m = tl.program_id(1) * BM + tl.arange(0, BM)
+    n = tl.program_id(2) * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, LW, BK):
+        k = k0 + tl.arange(0, BK)
+        o = tl.load(OL + (m[:, None] * H + h) * LW + k[None, :], mask=m[:, None] < R, other=0.0)
+        w = tl.load(WV + (h * DV + n[None, :]) * LW + k[:, None])
+        acc = tl.dot(o, w.to(tl.float8e4nv, bitcast=True).to(tl.float32).to(tl.bfloat16), acc)
+    y = acc * tl.load(SV + h * DV + n)[None, :]
+    tl.store(OUT + (m[:, None] * H + h) * DV + n[None, :], y.to(tl.bfloat16), mask=m[:, None] < R)
+
+
 class RowF8:
     """kv_b's key or value rows in e4m3 with an fp32 scale a row: codes uint8 [H, rows, LW], scales [H, rows]."""
 
@@ -314,6 +361,13 @@ def absorb(q: torch.Tensor, wk, out: torch.Tensor) -> torch.Tensor:
     rows, heads, d = q.shape
     lw = wk.shape[2]
     f8 = isinstance(wk, RowF8)
+    if q.is_cuda and f8 and rows > ROW_KERNEL and not PROMPT_BMM and d % 64 == 0 and lw % 64 == 0:
+        if q.stride(2) != 1 or out.stride(2) != 1:
+            raise ValueError("absorb rows must be contiguous in their last dimension")
+        _absorb_mm[(heads, triton.cdiv(rows, PROMPT_BM), lw // 64)](
+            q, wk.codes, wk.scales, out, rows, q.stride(0), q.stride(1), out.stride(0), out.stride(1), D=d, LW=lw,
+            BM=PROMPT_BM, BN=64, BK=64, num_warps=4, num_stages=3)
+        return out
     if not q.is_cuda or rows > ROW_KERNEL:
         if f8:                          # fp32 products of the exact weights
             out.copy_(torch.bmm(q.transpose(0, 1).float(), wk.dense()).transpose(0, 1))
@@ -338,6 +392,14 @@ def expand(o_lat: torch.Tensor, wv, out: torch.Tensor) -> torch.Tensor:
     rows, heads, lw = o_lat.shape
     dv = wv.shape[1]
     f8 = isinstance(wv, RowF8)
+    if o_lat.is_cuda and f8 and rows > ROW_KERNEL and not PROMPT_BMM and dv % 64 == 0 and lw % 64 == 0:
+        o_lat = o_lat.contiguous()
+        if not out.is_contiguous():
+            raise ValueError("expand out must be contiguous")
+        _expand_mm[(heads, triton.cdiv(rows, PROMPT_BM), dv // 64)](
+            o_lat, wv.codes, wv.scales, out, rows, H=heads, DV=dv, LW=lw, BM=PROMPT_BM, BN=64, BK=64, num_warps=4,
+            num_stages=3)
+        return out
     if not o_lat.is_cuda or rows > ROW_KERNEL:
         if f8:
             out.copy_(torch.bmm(o_lat.transpose(0, 1).float(), wv.dense().transpose(1, 2)).transpose(0, 1))
