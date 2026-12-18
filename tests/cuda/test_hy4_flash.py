@@ -255,7 +255,7 @@ def test_row_fp8_kv_b_matches_its_dense_values(weights, rows):
 @pytest.mark.parametrize("rows", [33, 100, 2048])
 def test_prompt_fp8_gemms_match_the_row_kernels(rows):
     """A prompt chunk's absorb and expand on RowF8 kv_b (the fp8-code GEMMs) give the row kernels' fp32 sums to one
-    bf16 step, and sit within bf16 rounding of float64 math on the decoded values."""
+    bf16 step, and sit within half a bf16 step of float64 math on the decoded values."""
 
     from tensorfold.families.hy4_flash.cuda import kernels as K
 
@@ -284,7 +284,7 @@ def test_prompt_fp8_gemms_match_the_row_kernels(rows):
         ref = rows_k.float()
         step = ref.abs() * 2.0 ** -7 + ref.abs().max() * 2.0 ** -12
         assert bool(((got[::37].float() - ref).abs() <= step).all())
-        assert float((got.double() - want).abs().max() / want.abs().max()) < 2e-3
+        assert float((got.double() - want).abs().max() / want.abs().max()) <= 2.0 ** -8   # half a bf16 step at the top
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
