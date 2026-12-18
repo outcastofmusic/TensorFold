@@ -155,7 +155,9 @@ for rows in (1, 3):
 def test_the_fused_kernels_follow_the_torch_chains_in_triton_s_interpreter(tmp_path):
     pytest.importorskip("triton")
     root = Path(__file__).resolve().parents[1]
-    env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": os.pathsep.join([str(root / "src"), str(root)])}
+    # keep the caller's PYTHONPATH: the child imports this module, so it needs the same pytest the parent found
+    path = [str(root / "src"), str(root), *filter(None, [os.environ.get("PYTHONPATH")])]
+    env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": os.pathsep.join(path)}
     run = subprocess.run([sys.executable, "-c", INTERPRETED], check=False, env=env, capture_output=True, text=True,
                          timeout=240, cwd=tmp_path)
     assert run.returncode == 0, run.stderr[-2000:]
