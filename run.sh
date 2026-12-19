@@ -55,7 +55,7 @@
 # Bolt:  CONTEXT=131072 (a stream's KV is 8 KiB a token)  THINK_BUDGET=8000 (0: none); no disk states, one stream
 # LFM2:  CONTEXT=131072 (KV 20 KiB a token)  THINK_BUDGET=8000 (0: none); one stream, no drafts, no disk states.
 #        LFM Open License v1.0: commercial use is licensed only under US$10M annual revenue
-# Super: CONTEXT=131072  THINK_BUDGET=8000 (0: none); --precision checkpoint, --vision, MTP drafts; no guard, no disk states
+# Super: CONTEXT=131072  THINK_BUDGET=8000 (0: none)  GUARD=1 (the decision model beside it, for the gateway); --precision checkpoint, --vision, MTP drafts; no disk states
 #        NATIVE=$MODELS/tensorfold-1.2.2-linux-aarch64: the native server's bin/ and lib/ (./prepare.sh nemotron-3.5-super)
 set -euo pipefail
 shopt -s inherit_errexit            # a failure inside $(image) stops the caller too
@@ -444,23 +444,32 @@ hy4() {
 # Upstream TensorFold's native server, not this checkout's Python engine: TrueScore 94.1 and planning 62.6, thinking
 # off, ready in 44 s with 40 GiB available after load (2026-10-18). It runs the checkpoint's own FP8/NVFP4 math
 # (--precision checkpoint, the Blackwell default), whose replies differ from --precision full's (KL 0.0077 nats).
-# No thinking guard: it guards Qwen. d1 fits beside it: 7.3 GiB of the 40.
+# The native server has no thinking guard of its own. The decision model starts beside it on GUARD_PORT (GUARD=0: none)
+# for the gateway's guard check, which keys on the model name. d1 fits beside it too: 7.3 GiB of the 40.
 super() {
     local model="${SUPER_MODEL:-$MODELS/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4}"
+    local guard_dir="${GUARD_MODEL:-$MODELS/KnowLine-4B-Gen5.5-serve}" guard_name
     NATIVE="${NATIVE:-$MODELS/tensorfold-1.2.2-linux-aarch64}"
     [ -e "$model/config.json" ] || die "no checkpoint at $model (run ./prepare.sh nemotron-3.5-super)"
+    [ "${GUARD:-1}" = 0 ] || [ -e "$guard_dir/joint_head.safetensors" ] || [ -e "$guard_dir/label_readout.json" ] \
+        || die "no decision model at $guard_dir (run ./prepare.sh knowline, or GUARD=0)"
+    guard_name=$(basename "$guard_dir"); guard_name="${GUARD_NAME:-${guard_name%-serve}}"; guard_name="${guard_name,,}"
     [ -x "$NATIVE/bin/tensorfold-native" ] || die "no native server at $NATIVE/bin/tensorfold-native (run ./prepare.sh nemotron-3.5-super)"
     # WebP does not serve: 1.2.2 decodes it only through libwebp 1.6.0's libwebpdecoder, which the archive does not ship
     [ -e "$NATIVE/lib/libturbojpeg.so.0" ] || echo "run: no $NATIVE/lib/libturbojpeg.so.0, so the server refuses JPEG images (PNG serves)" >&2
     local budget=()
     [ "${THINK_BUDGET:-8000}" = 0 ] || budget=(--thinking-budget "${THINK_BUDGET:-8000}")
-    [ "${D1:-0}" = 0 ] || IMAGE=$(image)          # only d1 runs this checkout's image
+    [ "${D1:-0}" = 0 ] && [ "${GUARD:-1}" = 0 ] || IMAGE=$(image)   # only d1 and the guard run this checkout's image
     stop_all
     # 1.1.0 and later allocate the prompt cache up front (16 GiB by default: 49 snapshot slots plus copied rows), where 1.0.12 only
     # capped it; at 6 GiB Super leaves room for d1 beside it (18 Oct: 20 GiB available alone with the default)
     serve_native tensorfold-super -- "$model" --host 127.0.0.1 --port "$PORT" --name nemotron-3.5-super \
         --context "${CONTEXT:-131072}" --max-tokens "${CONTEXT:-131072}" --precision checkpoint --vision \
         --prompt-cache-gib "${SUPER_PROMPT_CACHE_GIB:-6}" "${budget[@]}" ${EXTRA:-}
+    if [ "${GUARD:-1}" != 0 ]; then
+        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        wait_ready guard-serve "$GUARD_PORT" || failed guard-serve
+    fi
     wait_ready tensorfold-super "$PORT" || failed tensorfold-super
     d1
 }
