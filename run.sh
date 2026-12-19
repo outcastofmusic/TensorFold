@@ -9,6 +9,7 @@
 #   ./run.sh nemotron-bolt     Nemotron 3.5 Bolt 74B-A9B (24 GB) with its LiLiCorr draft model
 #   ./run.sh lfm2-24b          Liquid's LFM2.5-24B-A2B (block FP8, 24.75 GB): tool routing and sub-agents
 #   ./run.sh nemotron-3.5-super    Nemotron 3.5 Super VL 120B-A12B (NVFP4, 75.1 GB) on upstream's native 1.2.2 server
+#   ./run.sh deepseek-v4.1-flash   DeepSeek-V4.1-Flash-1214 (EXL3 mul1, DSpark drafts, 1M context) on Mia's Zig recipe
 #   ./run.sh qwen4-35b         Qwen4-35B-A3B from RadixArk's NVFP4 checkpoint (46.9 GB) on Flash Next's engine, text only
 #   ./run.sh hy4-flash         Tencent's Hy4-flash 220B-A11B (NVFP4 experts, 88.5 GiB; Engram tables read from disk)
 #                              With D1=1 each model target but GLM also starts d1-3B, Liquid AI's decision model, on :30003 once
@@ -68,7 +69,7 @@ GUARD_PORT="${GUARD_PORT:-${CLEF_PORT:-30001}}"
 GUARD_MODEL="${GUARD_MODEL:-${CLEF_MODEL:-}}"
 D1_PORT="${D1_PORT:-30003}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
-NAMES="tensorfold-serve guard-serve clef-serve tensorfold-q27 tensorfold-glm tensorfold-bolt tensorfold-lfm2 tensorfold-super tensorfold-hy4 d1-serve tensorfold-build"
+NAMES="tensorfold-serve guard-serve clef-serve tensorfold-q27 tensorfold-glm tensorfold-bolt tensorfold-lfm2 tensorfold-super tensorfold-hy4 tensorfold-dsv41 d1-serve tensorfold-build"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/tensorfold-run"
 
 die() { echo "run: $*" >&2; exit 1; }
@@ -464,6 +465,22 @@ super() {
     d1
 }
 
+# DeepSeek V4.1 on Mia's recipe (upstream Zig TensorFold 83b5b7f1 plus its patches, image tensorfold-dsv41:...), where
+# this checkout's port trailed it (19 Dec, spark-143b): 37-40 tok/s decode at 1 stream and 83-85 at 4 against 26-30
+# and 41-44, prefill 1,916-2,039 tok/s against 755-783, 1M context against 65K (notes tf-runs/dsv41-1218). Its
+# start.sh builds nothing here: the image, weights, Engram shards and assets come from its scripts/prepare-tp1.sh.
+# Loading takes 17-18 minutes and leaves 4.4 GiB available, so no guard and no d1 run beside it.
+dsv41() {
+    local recipe="${DSV41_RECIPE:-$HOME/workspace/recipes/DeepSeek-V4.1-Flash-1214-One-DGX-Spark}"
+    [ -x "$recipe/start.sh" ] || die "no DeepSeek V4.1 recipe at $recipe"
+    stop_all
+    # VISION=0: the sidecar needs 6 GiB more. start.sh runs prepare-tp1.sh only when its prepared marker is stale
+    ( cd "$recipe" && env CONTAINER_NAME=tensorfold-dsv41 HOST=127.0.0.1 PORT="$PORT" SERVED_NAME=deepseek-v4.1-flash \
+        CONTEXT="${CONTEXT:-1048576}" PARALLEL="${PARALLEL:-4}" VISION=0 WAIT_TIMEOUT=2400 \
+        ./start.sh ${EXTRA:-} ) || { docker logs tensorfold-dsv41 2>&1 | tail -5 >&2; die "the DeepSeek V4.1 recipe did not start"; }
+    wait_ready tensorfold-dsv41 "$PORT" || failed tensorfold-dsv41
+}
+
 glm() {
     # The hybrid (Sushi's routed experts on Mosaic 12L's dense part) over Mosaic 12L: TrueScore 93.6 against 86.5,
     # paired difference +2.7 [-1.1, +7.3] over 76 scenarios, decode 5-7% slower (2026-10-13)
@@ -543,7 +560,7 @@ take_lock() {
     mkdir -p "$STATE"; exec 9>"$STATE/run.lock"; flock 9; run_locked=1
 }
 case "${1:-}" in
-    qwen-flash-next|glm-5.3-flash|qwen-flash-next-fp4|qwen4-35b|qwen-27b|nemotron-bolt|lfm2-24b|nemotron-3.5-super|hy4-flash)
+    qwen-flash-next|glm-5.3-flash|qwen-flash-next-fp4|qwen4-35b|qwen-27b|nemotron-bolt|lfm2-24b|nemotron-3.5-super|hy4-flash|deepseek-v4.1-flash)
         if [ -n "${TF_SWAP_CHILD:-}" ] || ! swapping; then take_lock; fi ;;
 esac
 case "${1:-}" in
@@ -557,6 +574,7 @@ case "${1:-}" in
     lfm2-24b)        ask_swap "$1" || { take_lock; lfm2; } ;;
     nemotron-3.5-super) ask_swap "$1" || { take_lock; super; } ;;
     hy4-flash)       ask_swap "$1" || { take_lock; hy4; } ;;
+    deepseek-v4.1-flash) ask_swap "$1" || { take_lock; dsv41; } ;;
     swap)            swap "${2:-}" ;;
     stop)            if swapping; then stop_swap; fi
                      stop_all ;;
