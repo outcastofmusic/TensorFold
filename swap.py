@@ -46,6 +46,9 @@ TARGET = {"qwen3.8-flash-next": "qwen-flash-next", "glm-5.3-flash": "glm-5.3-fla
           "lfm2.5-24b-a2b": "lfm2-24b", "nemotron-3.5-super": "nemotron-3.5-super", "hy4-flash": "hy4-flash",
           "deepseek-v4.1-flash": "deepseek-v4.1-flash", "nemochonk-nano": "nemochonk-nano"}
 ALIAS = {target: name for name, target in TARGET.items()}
+# Each entry's owned_by names the engine behind it, as that engine's own /v1/models does, so a gateway shapes the
+# requests for it (mini-llm-gateway reads it as the engine). The rest serve on TensorFold
+OWNED_BY = {"nemochonk-nano": "mistralai"}
 PORT = int(os.environ.get("PORT", "30000"))
 BACKEND = int(os.environ.get("BACKEND_PORT", "30002"))
 DEFAULT = os.environ.get("SWAP_DEFAULT", "qwen3.8-flash-next")
@@ -196,7 +199,7 @@ class Swapper:
         with self.cond:
             out = []
             for name in TARGET:
-                entry = {"id": name, "object": "model", "owned_by": "tensorfold", "loaded": name == self.current,
+                entry = {"id": name, "object": "model", "owned_by": OWNED_BY.get(name, "tensorfold"), "loaded": name == self.current,
                          "backend": backend() if name == self.current else None}
                 if name == self.loading:
                     entry["state"] = "loading"

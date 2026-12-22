@@ -604,3 +604,9 @@ def test_an_engine_that_lost_its_cuda_context_is_reloaded_by_the_next_request(sw
     finally:
         front.shutdown()
         backend.shutdown()
+
+
+def test_models_name_the_engine_behind_each_model(swap):
+    owners = {m["id"]: m["owned_by"] for m in swap.Swapper().models()}
+    assert owners["nemochonk-nano"] == "mistralai"      # the recipe's own server; the gateway shapes requests by it
+    assert owners["qwen3.8-flash-next"] == "tensorfold"
