@@ -500,7 +500,8 @@ dsv41() {
 # NemoChonk Nano 95B-A7B on Mia's recipe: its own C++/CUDA engine and a Python HTTP front, run on the host as the
 # systemd user units nemochonk-engine and nemochonk-http (no container). The engine quantizes the safetensors to MXFP8
 # at load, which the recipe times at 17 minutes, and holds 86.8 GiB at 524,288 tokens and 8 slots, so no guard and no
-# d1 run beside it. The clone carries one local commit (local/spark-serve): start.sh passes MODEL_NAME to the HTTP server
+# d1 run beside it. The clone carries two local commits (local/spark-serve): 464a934, start.sh passes MODEL_NAME to the
+# HTTP server; 791137e, a request without max_tokens gets the rest of the window (it stopped at 2,048) and a cut-off reply says length
 nemochonk_recipe() { echo "${NEMOCHONK_RECIPE:-$HOME/workspace/recipes/NemoChonk-Nano-Mistral-5-Nano-DGX-Spark}"; }
 nemochonk_up() { systemctl --user is-active --quiet nemochonk-engine nemochonk-http 2>/dev/null; }
 nemochonk() {
