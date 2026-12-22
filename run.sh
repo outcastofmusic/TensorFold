@@ -509,7 +509,7 @@ nemochonk() {
     [ -x "$recipe/build/nemochonk_engine" ] || die "no NemoChonk engine at $recipe/build (make -C $recipe -j8 TARGET=spark)"
     stop_all
     # start.sh waits for the engine's socket (ENGINE_TIMEOUT) and the HTTP server's /health, then sends one request
-    ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/hf/NemoChonk-Nano-95B-A7B-Preview}" \
+    ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
         MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 \
         ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
     curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
