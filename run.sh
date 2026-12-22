@@ -10,6 +10,7 @@
 #   ./run.sh lfm2-24b          Liquid's LFM2.5-24B-A2B (block FP8, 24.75 GB): tool routing and sub-agents
 #   ./run.sh nemotron-3.5-super    Nemotron 3.5 Super VL 120B-A12B (NVFP4, 75.1 GB) on upstream's native 1.2.2 server
 #   ./run.sh deepseek-v4.1-flash   DeepSeek-V4.1-Flash-1214 (EXL3 mul1, DSpark drafts, 1M context) on Mia's Zig recipe
+#   ./run.sh nemochonk-nano    Mistral's NemoChonk Nano 95B-A7B (MXFP8 at load, 512K context) on Mia's C++/CUDA recipe
 #   ./run.sh qwen4-35b         Qwen4-35B-A3B from RadixArk's NVFP4 checkpoint (46.9 GB) on Flash Next's engine, text only
 #   ./run.sh hy4-flash         Tencent's Hy4-flash 220B-A11B (NVFP4 experts, 88.5 GiB; Engram tables read from disk)
 #                              With D1=1 each model target but GLM also starts d1-3B, Liquid AI's decision model, on :30003 once
@@ -96,6 +97,7 @@ stop_all() {
         docker rm -f "$n" >/dev/null 2>&1 &
     done
     wait
+    if nemochonk_up; then was=1; "$(nemochonk_recipe)/stop.sh" >/dev/null; fi
     # A killed server's memory is back when the kill returns (1.7 s for GLM's 104 GiB), so the next start follows at
     # once. A GLM start that still finds too little is tried again. What the servers read through the page cache
     # (Qwen's 30 GiB n-gram table) is dropped from it here: left in, the next model's load evicts it page by page.
@@ -495,6 +497,25 @@ dsv41() {
     wait_ready tensorfold-dsv41 "$PORT" || failed tensorfold-dsv41
 }
 
+# NemoChonk Nano 95B-A7B on Mia's recipe: its own C++/CUDA engine and a Python HTTP front, run on the host as the
+# systemd user units nemochonk-engine and nemochonk-http (no container). The engine quantizes the safetensors to MXFP8
+# at load, which the recipe times at 17 minutes, and holds 86.8 GiB at 524,288 tokens and 8 slots, so no guard and no
+# d1 run beside it. The clone carries one local commit (local/spark-serve): start.sh passes MODEL_NAME to the HTTP server
+nemochonk_recipe() { echo "${NEMOCHONK_RECIPE:-$HOME/workspace/recipes/NemoChonk-Nano-Mistral-5-Nano-DGX-Spark}"; }
+nemochonk_up() { systemctl --user is-active --quiet nemochonk-engine nemochonk-http 2>/dev/null; }
+nemochonk() {
+    local recipe
+    recipe=$(nemochonk_recipe)
+    [ -x "$recipe/build/nemochonk_engine" ] || die "no NemoChonk engine at $recipe/build (make -C $recipe -j8 TARGET=spark)"
+    stop_all
+    # start.sh waits for the engine's socket (ENGINE_TIMEOUT) and the HTTP server's /health, then sends one request
+    ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
+        MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 \
+        ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
+    curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
+    echo "run: nemochonk answers on http://127.0.0.1:$PORT/v1"
+}
+
 glm() {
     # The hybrid (Sushi's routed experts on Mosaic 12L's dense part) over Mosaic 12L: TrueScore 93.6 against 86.5,
     # paired difference +2.7 [-1.1, +7.3] over 76 scenarios, decode 5-7% slower (2026-10-13)
@@ -560,6 +581,10 @@ status() {
         case $n in guard-serve|clef-serve) port=$GUARD_PORT ;; d1-serve) port=$D1_PORT ;; esac
         curl -sf -m 3 "http://127.0.0.1:$port/v1/models" >/dev/null 2>&1 && echo "$n: ready on 127.0.0.1:$port" || echo "$n: loading"
     done
+    if nemochonk_up; then
+        any=1
+        curl -sf -m 3 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1 && echo "nemochonk: ready on 127.0.0.1:$PORT" || echo "nemochonk: loading"
+    fi
     [ "$any" = 1 ] || echo "nothing is running"
 }
 
@@ -574,7 +599,7 @@ take_lock() {
     mkdir -p "$STATE"; exec 9>"$STATE/run.lock"; flock 9; run_locked=1
 }
 case "${1:-}" in
-    qwen-flash-next|glm-5.3-flash|qwen-flash-next-fp4|qwen4-35b|qwen-27b|nemotron-bolt|lfm2-24b|nemotron-3.5-super|hy4-flash|deepseek-v4.1-flash)
+    qwen-flash-next|glm-5.3-flash|qwen-flash-next-fp4|qwen4-35b|qwen-27b|nemotron-bolt|lfm2-24b|nemotron-3.5-super|hy4-flash|deepseek-v4.1-flash|nemochonk-nano)
         if [ -n "${TF_SWAP_CHILD:-}" ] || ! swapping; then take_lock; fi ;;
 esac
 case "${1:-}" in
@@ -589,6 +614,7 @@ case "${1:-}" in
     nemotron-3.5-super) ask_swap "$1" || { take_lock; super; } ;;
     hy4-flash)       ask_swap "$1" || { take_lock; hy4; } ;;
     deepseek-v4.1-flash) ask_swap "$1" || { take_lock; dsv41; } ;;
+    nemochonk-nano)  ask_swap "$1" || { take_lock; nemochonk; } ;;
     swap)            swap "${2:-}" ;;
     stop)            if swapping; then stop_swap; fi
                      stop_all ;;

@@ -44,7 +44,7 @@ TARGET = {"qwen3.8-flash-next": "qwen-flash-next", "glm-5.3-flash": "glm-5.3-fla
           "qwen3.8-flash-next-fp4": "qwen-flash-next-fp4", "qwen4-35b-a3b": "qwen4-35b",
           "qwen3.8-27b": "qwen-27b", "nemotron-3.5-bolt": "nemotron-bolt",
           "lfm2.5-24b-a2b": "lfm2-24b", "nemotron-3.5-super": "nemotron-3.5-super", "hy4-flash": "hy4-flash",
-          "deepseek-v4.1-flash": "deepseek-v4.1-flash"}
+          "deepseek-v4.1-flash": "deepseek-v4.1-flash", "nemochonk-nano": "nemochonk-nano"}
 ALIAS = {target: name for name, target in TARGET.items()}
 PORT = int(os.environ.get("PORT", "30000"))
 BACKEND = int(os.environ.get("BACKEND_PORT", "30002"))
