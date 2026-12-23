@@ -500,8 +500,10 @@ dsv41() {
 # NemoChonk Nano 95B-A7B on Mia's recipe: its own C++/CUDA engine and a Python HTTP front, run on the host as the
 # systemd user units nemochonk-engine and nemochonk-http (no container). The engine quantizes the safetensors to MXFP8
 # at load, which the recipe times at 17 minutes, and holds 86.8 GiB at 524,288 tokens and 8 slots, so no guard and no
-# d1 run beside it. The clone carries two local commits (local/spark-serve): 464a934, start.sh passes MODEL_NAME to the
-# HTTP server; 791137e, a request without max_tokens gets the rest of the window (it stopped at 2,048) and a cut-off reply says length
+# d1 run beside it. The clone serves local/spark-serve, our upstream PR branch pr/conversations on Mia's b5d52bb: it
+# adds thinking_budget (NC_THINKING_BUDGET is the default, THINK_BUDGET here as for TensorFold), gives a request without
+# max_tokens the rest of the window (it stopped at 2,048), and fixes the conversations that answered 500. The old
+# clone is local/spark-serve-efa3b08.
 nemochonk_recipe() { echo "${NEMOCHONK_RECIPE:-$HOME/workspace/recipes/NemoChonk-Nano-Mistral-5-Nano-DGX-Spark}"; }
 nemochonk_up() { systemctl --user is-active --quiet nemochonk-engine nemochonk-http 2>/dev/null; }
 nemochonk() {
@@ -511,7 +513,7 @@ nemochonk() {
     stop_all
     # start.sh waits for the engine's socket (ENGINE_TIMEOUT) and the HTTP server's /health, then sends one request
     ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
-        MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 \
+        MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 NC_THINKING_BUDGET="${THINK_BUDGET:-8000}" \
         ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
     curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
     echo "run: nemochonk answers on http://127.0.0.1:$PORT/v1"
