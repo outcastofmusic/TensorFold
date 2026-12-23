@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Serve one model from this checkout on a DGX Spark, with the settings the fork measured as best (README, "Run it").
 #
-#   ./run.sh                   the default: ./run.sh swap qwen-flash-next, every model on one endpoint, Qwen loaded first
+#   ./run.sh                   the default: ./run.sh swap nemochonk-nano, every model on one endpoint, NemoChonk loaded first
 #   ./run.sh qwen-flash-next   Qwen3.8 Flash Next on 127.0.0.1:30000, with KnowLine-4B beside it as the thinking guard
 #   ./run.sh glm-5.3-flash     GLM-5.3 Flash on 127.0.0.1:30000, with its DFlash2 draft model
 #   ./run.sh qwen-flash-next-fp4   Qwen3.8 Flash Next from NVIDIA's FP4-Local checkpoint (QAD NVFP4), KnowLine-4B beside it
@@ -606,7 +606,7 @@ case "${1:-}" in
         if [ -n "${TF_SWAP_CHILD:-}" ] || ! swapping; then take_lock; fi ;;
 esac
 case "${1:-}" in
-    "")              swap qwen-flash-next ;;
+    "")              swap nemochonk-nano ;;
     qwen-flash-next) ask_swap "$1" || { take_lock; qwen; } ;;
     glm-5.3-flash)   ask_swap "$1" || { take_lock; glm; } ;;
     qwen-flash-next-fp4) ask_swap "$1" || { take_lock; qwen_fp4; } ;;
