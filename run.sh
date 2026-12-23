@@ -516,9 +516,13 @@ nemochonk() {
     guard_name=$(basename "$guard_dir"); guard_name="${GUARD_NAME:-${guard_name%-serve}}"; guard_name="${guard_name,,}"
     [ "${GUARD:-1}" = 0 ] || IMAGE=$(image)
     stop_all
-    # start.sh waits for the engine's socket (ENGINE_TIMEOUT) and the HTTP server's /health, then sends one request
+    # start.sh waits for the engine's socket (ENGINE_TIMEOUT) and the HTTP server's /health, then sends one request.
+    # 64 global prefix entries (upstream 16) keep outputs as they are: 16 hold one round of 8 agent sessions, and a
+    # tool loop that keeps its reasoning reuses its reply entry (notes tf-runs/nemochonk-1222/engine-review B3, 1.7 GiB).
+    # A 0.80 draft temperature scale measured no gain on 23 Dec (window 9), so upstream's 0.92 stays
     ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
         MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 NC_THINKING_BUDGET="${THINK_BUDGET:-8000}" \
+        NC_PREFIX_GLOBAL_LRU="${NC_PREFIX_GLOBAL_LRU:-64}" \
         ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
     curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
     echo "run: nemochonk answers on http://127.0.0.1:$PORT/v1"
