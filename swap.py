@@ -13,7 +13,7 @@ clients that time out on a silent connection stay connected. Python's standard l
     GET  /swap           {"loaded": ..., "loading": ..., "running": n, "backend": "127.0.0.1:30002" or null}
     POST /swap/<model>   load a model now and answer when it is ready
 
-Environment: PORT=30000, BACKEND_PORT=30002, SWAP_DEFAULT=qwen3.8-flash-next (for a request that names neither),
+Environment: PORT=30000, BACKEND_PORT=30002, SWAP_DEFAULT=nemochonk-nano (for a request that names neither),
 SWAP_DRAIN=600 (seconds a swap waits for running requests before it cuts them off), SWAP_HOLD=0 (seconds a model
 stays loaded before a request for the other one may replace it: with two clients on two models, each then gets a turn
 of that length where otherwise every request would pay a swap), SWAP_TIMEOUT=3600 (seconds the backend may stay
@@ -51,7 +51,7 @@ ALIAS = {target: name for name, target in TARGET.items()}
 OWNED_BY = {"nemochonk-nano": "mistralai"}
 PORT = int(os.environ.get("PORT", "30000"))
 BACKEND = int(os.environ.get("BACKEND_PORT", "30002"))
-DEFAULT = os.environ.get("SWAP_DEFAULT", "qwen3.8-flash-next")
+DEFAULT = os.environ.get("SWAP_DEFAULT", "nemochonk-nano")
 DRAIN = float(os.environ.get("SWAP_DRAIN", "600"))
 HOLD = float(os.environ.get("SWAP_HOLD", "0"))
 TIMEOUT = float(os.environ.get("SWAP_TIMEOUT", "3600"))
