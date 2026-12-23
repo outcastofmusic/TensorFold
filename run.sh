@@ -499,17 +499,22 @@ dsv41() {
 
 # NemoChonk Nano 95B-A7B on Mia's recipe: its own C++/CUDA engine and a Python HTTP front, run on the host as the
 # systemd user units nemochonk-engine and nemochonk-http (no container). The engine quantizes the safetensors to MXFP8
-# at load, which the recipe times at 17 minutes, and holds 86.8 GiB at 524,288 tokens and 8 slots, so no guard and no
-# d1 run beside it. The clone serves local/spark-serve, our upstream PR branch pr/conversations on Mia's b5d52bb: it
-# adds thinking_budget (NC_THINKING_BUDGET is the default, THINK_BUDGET here as for TensorFold), gives a request without
-# max_tokens the rest of the window (it stopped at 2,048), and fixes the conversations that answered 500. The old
-# clone is local/spark-serve-efa3b08.
+# at load, which the recipe times at 17 minutes, and holds 86.8 GiB at 524,288 tokens and 8 slots, so no d1 runs
+# beside it. KnowLine-4B does (GUARD=1, the default). The clone serves local/spark-serve, our upstream PR branch
+# pr/conversations on Mia's b5d52bb: it adds thinking_budget (NC_THINKING_BUDGET is the default, THINK_BUDGET here as
+# for TensorFold), gives a request without max_tokens the rest of the window (it stopped at 2,048), and fixes the
+# conversations that answered 500. The old clone is local/spark-serve-efa3b08.
 nemochonk_recipe() { echo "${NEMOCHONK_RECIPE:-$HOME/workspace/recipes/NemoChonk-Nano-Mistral-5-Nano-DGX-Spark}"; }
 nemochonk_up() { systemctl --user is-active --quiet nemochonk-engine nemochonk-http 2>/dev/null; }
 nemochonk() {
     local recipe
+    local recipe guard_dir="${GUARD_MODEL:-$MODELS/KnowLine-4B-Gen5.5-serve}" guard_name
     recipe=$(nemochonk_recipe)
     [ -x "$recipe/build/nemochonk_engine" ] || die "no NemoChonk engine at $recipe/build (make -C $recipe -j8 TARGET=spark)"
+    [ "${GUARD:-1}" = 0 ] || [ -e "$guard_dir/joint_head.safetensors" ] || [ -e "$guard_dir/label_readout.json" ] \
+        || die "no decision model at $guard_dir (run ./prepare.sh knowline, or GUARD=0)"
+    guard_name=$(basename "$guard_dir"); guard_name="${GUARD_NAME:-${guard_name%-serve}}"; guard_name="${guard_name,,}"
+    [ "${GUARD:-1}" = 0 ] || IMAGE=$(image)
     stop_all
     # start.sh waits for the engine's socket (ENGINE_TIMEOUT) and the HTTP server's /health, then sends one request
     ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
@@ -517,6 +522,18 @@ nemochonk() {
         ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
     curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
     echo "run: nemochonk answers on http://127.0.0.1:$PORT/v1"
+    # The decision model starts after NemoChonk, so its admission counts NemoChonk's memory. It serves harnesses on
+    # GUARD_PORT and steers nothing: the gateway's think_guard needs an engine that continues a reply, which the
+    # recipe does not. A guard that does not start leaves NemoChonk serving.
+    if [ "${GUARD:-1}" != 0 ]; then
+        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        if wait_ready guard-serve "$GUARD_PORT"; then
+            echo "run: $guard_name answers on http://127.0.0.1:$GUARD_PORT/v1, $(avail_mib) MiB available"
+        else
+            docker logs guard-serve 2>&1 | tail -3 >&2; docker rm -f guard-serve >/dev/null 2>&1
+            echo "run: $guard_name did not start beside NemoChonk; NemoChonk serves without it" >&2
+        fi
+    fi
 }
 
 glm() {
