@@ -523,9 +523,14 @@ nemochonk() {
     # The verify shortlist (recipe phase1/s6) scores 1-stream verify steps from an MXFP4 top 4,096 with an exact
     # rerank: 0 min_p misses and 0 logit mismatches over 52,950 live rows, +3.0% at 1 stream, 408 MiB
     # (notes tf-runs/nemochonk-1222/specs, window 12b). Recipes without it ignore the variable
+    # MXFP4 decode copies of the GDP weights (Mia's GDP_QUANT=mxfp4) and of the trunk (TRUNK_QUANT=mxfp4, which keeps
+    # MXFP8 for prefill only with upstream PR #17, recipe phase2/s3) change outputs: TrueScore 93.0 against 90.3 for
+    # MXFP8, paired quality +2.4 [-0.2, +6.0], and +15.8% decode, +1.6 GiB (window 14, 25 Dec). A recipe without
+    # PR #17 loses Track B prefill under TRUNK_QUANT=mxfp4, so serve older recipes with TRUNK_QUANT=mxfp8
     ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
         MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 NC_THINKING_BUDGET="${THINK_BUDGET:-8000}" \
         NC_PREFIX_GLOBAL_LRU="${NC_PREFIX_GLOBAL_LRU:-64}" NC_VERIFY_SHORTLIST="${NC_VERIFY_SHORTLIST:-1}" \
+        GDP_QUANT="${GDP_QUANT:-mxfp4}" TRUNK_QUANT="${TRUNK_QUANT:-mxfp4}" \
         ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
     curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
     echo "run: nemochonk answers on http://127.0.0.1:$PORT/v1"
