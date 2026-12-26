@@ -16,6 +16,7 @@
 #                              With D1=1 each model target but GLM also starts d1-3B, Liquid AI's decision model, on :30003 once
 #                              the model answers (POST /v1/systemone and /v1/decisions; docs/d1-sidecar.md)
 #   ./run.sh swap              one endpoint on 127.0.0.1:30000 that loads whichever model a request names (swap.py)
+#   ./run.sh guard [spark|tensorfold]   restart only the decision model on GUARD_PORT, on that engine (kept for later starts)
 #   ./run.sh stop              stop whatever this script started
 #   ./run.sh status            what is running and whether it answers
 #
@@ -162,6 +163,52 @@ serve_native() {  # container name, docker flags..., --, tensorfold-native serve
         --entrypoint /opt/tensorfold/bin/tensorfold-native "$BASE" serve "$@" --no-update-check >/dev/null
 }
 
+# The decision model on GUARD_PORT runs on one of two engines. tensorfold is this checkout's `tensorfold serve`, the
+# Reference engine. spark is our KnowLine Engine from spark-engines (C++/CUDA, one model), in the image GUARD_IMAGE,
+# which a switch window builds from a tested binary and tags spark-knowline:serve (spark-engines tools/switch).
+# `./run.sh guard <engine>` restarts only the guard, and once it answers keeps the choice in $STATE/guard-engine, so
+# every later start of the guard, the swap endpoint's included, uses it. GUARD_ENGINE overrides the kept choice for
+# one start. With no choice kept the guard runs on tensorfold, so `./run.sh guard tensorfold` is the whole rollback.
+guard_engine() {
+    local engine="${GUARD_ENGINE:-$(cat "$STATE/guard-engine" 2>/dev/null || echo tensorfold)}"
+    case $engine in
+        tensorfold|spark) echo "$engine" ;;
+        *) die "GUARD_ENGINE=$engine: the guard runs on spark or tensorfold" ;;
+    esac
+}
+
+guard_serve() {  # decision model folder, served name
+    if [ "$(guard_engine)" = spark ]; then
+        # the image's entrypoint is the Engine, which takes the same arguments as `tensorfold serve` here and loads no
+        # Python; it links libcudart and libcublasLt from the image and libcuda from the driver --gpus mounts
+        docker run -d --init --name guard-serve --gpus all --ipc=host --network host -v "$MODELS:$MODELS:ro" \
+            "${GUARD_IMAGE:-spark-knowline:serve}" "$1" --host 127.0.0.1 --port "$GUARD_PORT" --name "$2" --context 16384 >/dev/null
+    else
+        serve guard-serve -- "$1" --host 127.0.0.1 --port "$GUARD_PORT" --name "$2" --context 16384
+    fi
+}
+
+guard() {  # [engine]: restart only the decision model on GUARD_PORT, on that engine; the loaded model keeps serving
+    local guard_dir="${GUARD_MODEL:-$MODELS/KnowLine-4B-Gen5.5-serve}" guard_name engine
+    [ -z "${1:-}" ] || GUARD_ENGINE=$1
+    engine=$(guard_engine)
+    [ -e "$guard_dir/joint_head.safetensors" ] || [ -e "$guard_dir/label_readout.json" ] \
+        || die "no decision model at $guard_dir (run ./prepare.sh knowline)"
+    guard_name=$(basename "$guard_dir"); guard_name="${GUARD_NAME:-${guard_name%-serve}}"; guard_name="${guard_name,,}"
+    if [ "$engine" = spark ]; then
+        docker image inspect "${GUARD_IMAGE:-spark-knowline:serve}" >/dev/null 2>&1 \
+            || die "no image ${GUARD_IMAGE:-spark-knowline:serve} (spark-engines tools/switch/window.sh builds it)"
+    else
+        IMAGE=$(image)
+    fi
+    docker rm -f guard-serve clef-serve >/dev/null 2>&1 || true
+    guard_serve "$guard_dir" "$guard_name"
+    wait_ready guard-serve "$GUARD_PORT" || failed guard-serve
+    mkdir -p "$STATE"
+    echo "$engine" > "$STATE/guard-engine"
+    echo "run: $guard_name serves on $engine; later guard starts use it too"
+}
+
 wait_ready() {  # container name, port; returns 1 when the server exited while loading
     local i
     echo "run: $1 is loading; docker logs -f $1"
@@ -272,7 +319,7 @@ qwen() {  # [served name] [clef_first: 1 starts the decision model before Qwen]
     # decision model starts first there and Qwen's admission sizes its caches around it: 10.1 GiB for caches, 21 GiB
     # left with Clef-Flash (2026-10-17)
     if [ "${GUARD:-1}" != 0 ] && [ "$clef_first" = 1 ]; then
-        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        guard_serve "$guard_dir" "$guard_name"
         wait_ready guard-serve "$GUARD_PORT" || failed guard-serve
     fi
     [ -z "${KEPT:-}" ] || flags+=(-e "TENSORFOLD_KEPT_STATES=$KEPT")
@@ -304,7 +351,7 @@ qwen() {  # [served name] [clef_first: 1 starts the decision model before Qwen]
         "${vision[@]}" "${guard[@]}" "${budget[@]}" $extra
     # the decision model starts second: it is ready 17 s before Qwen either way, and Qwen's start is the one a switch waits for
     if [ "${GUARD:-1}" != 0 ] && [ "$clef_first" != 1 ]; then
-        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        guard_serve "$guard_dir" "$guard_name"
         wait_ready guard-serve "$GUARD_PORT" || failed guard-serve
     fi
     wait_ready tensorfold-serve "$PORT" || failed tensorfold-serve
@@ -474,7 +521,7 @@ super() {
         --context "${CONTEXT:-131072}" --max-tokens "${CONTEXT:-131072}" --precision checkpoint --vision \
         --prompt-cache-gib "${SUPER_PROMPT_CACHE_GIB:-6}" --parallel "${SUPER_PARALLEL:-8}" "${budget[@]}" ${EXTRA:-}
     if [ "${GUARD:-1}" != 0 ]; then
-        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        guard_serve "$guard_dir" "$guard_name"
         wait_ready guard-serve "$GUARD_PORT" || failed guard-serve
     fi
     wait_ready tensorfold-super "$PORT" || failed tensorfold-super
@@ -538,7 +585,7 @@ nemochonk() {
     # GUARD_PORT and steers nothing: the gateway's think_guard needs an engine that continues a reply, which the
     # recipe does not. A guard that does not start leaves NemoChonk serving.
     if [ "${GUARD:-1}" != 0 ]; then
-        serve guard-serve -- "$guard_dir" --host 127.0.0.1 --port "$GUARD_PORT" --name "$guard_name" --context 16384
+        guard_serve "$guard_dir" "$guard_name"
         if wait_ready guard-serve "$GUARD_PORT"; then
             echo "run: $guard_name answers on http://127.0.0.1:$GUARD_PORT/v1, $(avail_mib) MiB available"
         else
@@ -648,8 +695,9 @@ case "${1:-}" in
     deepseek-v4.1-flash) ask_swap "$1" || { take_lock; dsv41; } ;;
     nemochonk-nano)  ask_swap "$1" || { take_lock; nemochonk; } ;;
     swap)            swap "${2:-}" ;;
+    guard)           take_lock; guard "${2:-}" ;;
     stop)            if swapping; then stop_swap; fi
                      stop_all ;;
     status)          status ;;
-    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
