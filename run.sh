@@ -10,7 +10,7 @@
 #   ./run.sh lfm2-24b          Liquid's LFM2.5-24B-A2B (block FP8, 24.75 GB): tool routing and sub-agents
 #   ./run.sh nemotron-3.5-super    Nemotron 3.5 Super VL 120B-A12B (NVFP4, 75.1 GB) on upstream's native 1.2.2 server
 #   ./run.sh deepseek-v4.1-flash   DeepSeek-V4.1-Flash-1214 (EXL3 mul1, DSpark drafts, 1M context) on Mia's Zig recipe
-#   ./run.sh nemochonk-nano    Mistral's NemoChonk Nano 95B-A7B (MXFP8 at load, 512K context) on Mia's C++/CUDA recipe
+#   ./run.sh nemochonk-nano    Mistral's NemoChonk Nano 95B-A7B (MXFP8 at load, 512K context) on Mia's C++/CUDA recipe (NEMOCHONK_ENGINE=spark: our Engine)
 #   ./run.sh qwen4-35b         Qwen4-35B-A3B from RadixArk's NVFP4 checkpoint (46.9 GB) on Flash Next's engine, text only
 #   ./run.sh hy4-flash         Tencent's Hy4-flash 220B-A11B (NVFP4 experts, 88.5 GiB; Engram tables read from disk)
 #                              With D1=1 each model target but GLM also starts d1-3B, Liquid AI's decision model, on :30003 once
@@ -59,6 +59,9 @@
 #        LFM Open License v1.0: commercial use is licensed only under US$10M annual revenue
 # Super: CONTEXT=131072  THINK_BUDGET=8000 (0: none)  SUPER_PARALLEL=8  GUARD=1 (the decision model beside it, for the gateway); --precision checkpoint, --vision, MTP drafts; no disk states
 #        NATIVE=$MODELS/tensorfold-1.4.6-z1-linux-aarch64: the native server's bin/ and lib/ (1.2.2's from ./prepare.sh nemotron-3.5-super)
+# NemoChonk: CONTEXT=524288  PARALLEL=8  THINK_BUDGET=8000  GUARD=1  NEMOCHONK_MODEL  NEMOCHONK_RECIPE (Mia's clone)
+#        NEMOCHONK_ENGINE=mia (spark: our NemoChonk Engine from spark-engines, the binary NEMOCHONK_ENGINE_BIN=
+#        ~/workspace/spark-engines/build/engines/nemochonk/nemochonk, run on the host; log ~/.local/state/tensorfold-run/nemochonk-spark.log)
 set -euo pipefail
 shopt -s inherit_errexit            # a failure inside $(image) stops the caller too
 
@@ -92,13 +95,14 @@ uncache() {  # drop the served checkpoints' files from the page cache (they stay
 }
 
 stop_all() {
-    local was=0 n start=$SECONDS
+    local was=0 n pid start=$SECONDS
     for n in $NAMES; do
         up "$n" && was=1
         docker rm -f "$n" >/dev/null 2>&1 &
     done
     wait
     if nemochonk_up; then was=1; "$(nemochonk_recipe)/stop.sh" >/dev/null; fi
+    if pid=$(nemochonk_spark_pid); then was=1; nemochonk_spark_stop "$pid"; fi
     # A killed server's memory is back when the kill returns (1.7 s for GLM's 104 GiB), so the next start follows at
     # once. A GLM start that still finds too little is tried again. What the servers read through the page cache
     # (Qwen's 30 GiB n-gram table) is dropped from it here: left in, the next model's load evicts it page by page.
@@ -553,11 +557,76 @@ dsv41() {
 # conversations that answered 500. The old clone is local/spark-serve-efa3b08.
 nemochonk_recipe() { echo "${NEMOCHONK_RECIPE:-$HOME/workspace/recipes/NemoChonk-Nano-Mistral-5-Nano-DGX-Spark}"; }
 nemochonk_up() { systemctl --user is-active --quiet nemochonk-engine nemochonk-http 2>/dev/null; }
+
+# NemoChonk runs on one of two engines. mia is Mia's recipe above, the Reference engine. spark is our NemoChonk Engine
+# from spark-engines (C++/CUDA, one model): the binary NEMOCHONK_ENGINE_BIN, run on the host as one process. Its PID
+# and binary path sit in $STATE/nemochonk-spark.pid, so stop and status find it by PID. NEMOCHONK_ENGINE=spark picks
+# it for that start; with the variable unset run.sh starts Mia's recipe as before. Under the swap endpoint the
+# variable comes from the environment of `./run.sh swap`, because swap.py passes its own to the run.sh it starts.
+nemochonk_engine() {
+    case ${NEMOCHONK_ENGINE:-mia} in
+        mia|spark) echo "${NEMOCHONK_ENGINE:-mia}" ;;
+        *) die "NEMOCHONK_ENGINE=$NEMOCHONK_ENGINE: NemoChonk runs on spark or mia" ;;
+    esac
+}
+nemochonk_bin() { echo "${NEMOCHONK_ENGINE_BIN:-$HOME/workspace/spark-engines/build/engines/nemochonk/nemochonk}"; }
+
+nemochonk_spark_pid() {  # prints the Engine's PID while the process the pid file names still runs its binary
+    local pid bin
+    read -r pid bin 2>/dev/null < "$STATE/nemochonk-spark.pid" || return 1
+    # the binary's path in the command line, not /proc/<pid>/exe: a rebuild while it serves turns exe into "(deleted)"
+    [ -n "$pid" ] && tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -qxF "$bin" && echo "$pid"
+}
+
+nemochonk_spark_stop() {  # pid: SIGTERM, up to 30 s for the Engine to free its memory, then SIGKILL
+    local i
+    kill "$1" 2>/dev/null || true
+    for i in $(seq 120); do [ -e "/proc/$1" ] || break; sleep 0.25; done
+    if [ -e "/proc/$1" ]; then
+        kill -9 "$1" 2>/dev/null || true
+        for i in $(seq 40); do [ -e "/proc/$1" ] || break; sleep 0.25; done
+    fi
+    rm -f "$STATE/nemochonk-spark.pid"
+}
+
+nemochonk_spark() {  # start the Engine on PORT and wait until /v1/models answers
+    local bin pid i log="$STATE/nemochonk-spark.log"
+    bin=$(readlink -f "$(nemochonk_bin)")
+    # The Engine binds its port only once the weights are on the device, so a server already answering there would
+    # pass the readiness probe below in its place
+    ! curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null || die "something already answers on 127.0.0.1:$PORT"
+    mkdir -p "$STATE"
+    # setsid: the Engine outlives this run.sh and the swap endpoint's process group, as Mia's systemd units do. A
+    # background job of a script leads no process group, so setsid runs the Engine in place and $! is its PID.
+    # 9>&-: fd 9 is run.lock here, and an Engine that kept it would block every later run.sh while it serves
+    setsid "$bin" "${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" --host 127.0.0.1 --port "$PORT" \
+        --name nemochonk-nano --context "${CONTEXT:-524288}" --slots "${PARALLEL:-8}" >>"$log" 2>&1 </dev/null 9>&- &
+    pid=$!
+    echo "$pid $bin" > "$STATE/nemochonk-spark.pid"
+    echo "run: the NemoChonk Engine (pid $pid) is loading; tail -f $log"
+    for i in $(seq 9600); do                     # 40 minutes, Mia's ENGINE_TIMEOUT
+        curl -sf -m 3 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1 && return 0
+        if [ ! -e "/proc/$pid" ]; then
+            rm -f "$STATE/nemochonk-spark.pid"
+            tail -5 "$log" >&2
+            die "the NemoChonk Engine exited while loading"
+        fi
+        sleep 0.25
+    done
+    nemochonk_spark_stop "$pid"
+    die "the NemoChonk Engine did not answer within 40 minutes"
+}
+
 nemochonk() {
     local recipe
-    local recipe guard_dir="${GUARD_MODEL:-$MODELS/KnowLine-4B-Gen5.5-serve}" guard_name
+    local recipe guard_dir="${GUARD_MODEL:-$MODELS/KnowLine-4B-Gen5.5-serve}" guard_name engine
+    engine=$(nemochonk_engine)
     recipe=$(nemochonk_recipe)
-    [ -x "$recipe/build/nemochonk_engine" ] || die "no NemoChonk engine at $recipe/build (make -C $recipe -j8 TARGET=spark)"
+    if [ "$engine" = spark ]; then
+        [ -x "$(nemochonk_bin)" ] || die "no NemoChonk Engine at $(nemochonk_bin) (spark-engines: cmake --preset default && cmake --build build --target nemochonk)"
+    else
+        [ -x "$recipe/build/nemochonk_engine" ] || die "no NemoChonk engine at $recipe/build (make -C $recipe -j8 TARGET=spark)"
+    fi
     [ "${GUARD:-1}" = 0 ] || [ -e "$guard_dir/joint_head.safetensors" ] || [ -e "$guard_dir/label_readout.json" ] \
         || die "no decision model at $guard_dir (run ./prepare.sh knowline, or GUARD=0)"
     guard_name=$(basename "$guard_dir"); guard_name="${GUARD_NAME:-${guard_name%-serve}}"; guard_name="${guard_name,,}"
@@ -574,12 +643,16 @@ nemochonk() {
     # MXFP8 for prefill only with upstream PR #17, recipe phase2/s3) change outputs: TrueScore 93.0 against 90.3 for
     # MXFP8, paired quality +2.4 [-0.2, +6.0], and +15.8% decode, +1.6 GiB (window 14, 25 Dec). A recipe without
     # PR #17 loses Track B prefill under TRUNK_QUANT=mxfp4, so serve older recipes with TRUNK_QUANT=mxfp8
-    ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
-        MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 NC_THINKING_BUDGET="${THINK_BUDGET:-8000}" \
-        NC_PREFIX_GLOBAL_LRU="${NC_PREFIX_GLOBAL_LRU:-64}" NC_VERIFY_SHORTLIST="${NC_VERIFY_SHORTLIST:-1}" \
-        GDP_QUANT="${GDP_QUANT:-mxfp4}" TRUNK_QUANT="${TRUNK_QUANT:-mxfp4}" \
-        ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
-    curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
+    if [ "$engine" = spark ]; then
+        nemochonk_spark
+    else
+        ( cd "$recipe" && env HOST=127.0.0.1 PORT="$PORT" MODEL_NAME=nemochonk-nano MODEL_DIR="${NEMOCHONK_MODEL:-$MODELS/NemoChonk-Nano-95B-A7B-Preview}" \
+            MAX_SEQ_LEN="${CONTEXT:-524288}" MAX_SLOTS="${PARALLEL:-8}" ENGINE_TIMEOUT=2400 NO_ANIM=1 NO_COLOR=1 NC_THINKING_BUDGET="${THINK_BUDGET:-8000}" \
+            NC_PREFIX_GLOBAL_LRU="${NC_PREFIX_GLOBAL_LRU:-64}" NC_VERIFY_SHORTLIST="${NC_VERIFY_SHORTLIST:-1}" \
+            GDP_QUANT="${GDP_QUANT:-mxfp4}" TRUNK_QUANT="${TRUNK_QUANT:-mxfp4}" \
+            ./start.sh ) || { tail -5 "$recipe/run/engine.log" >&2; die "the NemoChonk recipe did not start"; }
+        curl -sf -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null || die "NemoChonk does not answer on 127.0.0.1:$PORT"
+    fi
     echo "run: nemochonk answers on http://127.0.0.1:$PORT/v1"
     # The decision model starts after NemoChonk, so its admission counts NemoChonk's memory. It serves harnesses on
     # GUARD_PORT and steers nothing: the gateway's think_guard needs an engine that continues a reply, which the
@@ -650,7 +723,7 @@ glm() {
 }
 
 status() {
-    local n any=0
+    local n pid any=0
     swapping && { any=1; echo "swap endpoint: 127.0.0.1:$PORT $(curl -s -m 3 "http://127.0.0.1:$PORT/swap")"; PORT="${BACKEND_PORT:-30002}"; }
     for n in $NAMES; do
         up "$n" || continue
@@ -663,6 +736,15 @@ status() {
     if nemochonk_up; then
         any=1
         curl -sf -m 3 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1 && echo "nemochonk: ready on 127.0.0.1:$PORT" || echo "nemochonk: loading"
+    fi
+    if pid=$(nemochonk_spark_pid); then
+        any=1
+        # the Engine answers /health 503 after a sticky CUDA fault, and binds no port until its weights are loaded
+        case $(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PORT/health" 2>/dev/null) in
+            200) echo "nemochonk (spark Engine, pid $pid): ready on 127.0.0.1:$PORT" ;;
+            503) echo "nemochonk (spark Engine, pid $pid): faulted, /health answers 503; ./run.sh stop ends it" ;;
+            *)   echo "nemochonk (spark Engine, pid $pid): loading" ;;
+        esac
     fi
     [ "$any" = 1 ] || echo "nothing is running"
 }
